@@ -1,0 +1,8 @@
+{
+  "description": "A cloud-drive-style file management system for storing, organizing, searching, previewing and managing files and folders.",
+  "entry": "client/dist/index.html",
+  "name": "菜菜子云盘",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "wen-jian-guan-li-xi-tong"
+}

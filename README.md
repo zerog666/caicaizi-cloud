@@ -1,0 +1,42 @@
+# 菜菜子云盘
+
+谷歌云盘风格的文件管理系统，运行在 Muse Space 中。
+
+## 功能
+
+- 我的文件 / 最近 / 已加星标 / 回收站
+- 上传文件与文件夹（拖拽上传，单个上限 25MB）
+- 新建文件夹、可在线编辑的文本文件
+- 图标模式一行四个，支持列表模式切换与排序
+- 单击打开文件夹，长按进入多选，批量星标 / 下载 / 移至回收站
+- 预览图片、PDF、音视频与文本
+- 重命名、移动到、制作副本、加星标、详情备注
+- 搜索文件名 / 备注
+- 回收站还原、永久删除、清空
+- 存储空间用量显示
+- 顶部返回箭头逐级返回，标题居中
+- 手机端底部导航与底部弹出菜单
+
+## 截图
+
+![图标模式与文件菜单](screenshots/grid-menu.jpg)
+
+![底部弹出菜单](screenshots/bottom-menu.jpg)
+
+## 技术栈
+
+- React 19 + TypeScript + Tailwind CSS
+- 服务端 Actions（TypeScript）+ Drizzle ORM + SQLite
+- Bun 构建
+
+## 目录结构
+
+- `client/` 前端界面
+- `server/` 服务端 actions 与数据模型
+- `drizzle/` 数据库迁移
+- `space.json` Space 配置
+- `screenshots/` 界面截图
+
+## 说明
+
+本仓库为 Muse Space 的完整源码导出。`@hatch/space-sdk` 为 Muse Space 运行时依赖，在 Muse 环境中构建运行；用户文件数据（app.db、blobs）未包含在仓库中。
