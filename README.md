@@ -40,3 +40,13 @@
 ## 说明
 
 本仓库为 Muse Space 的完整源码导出。`@hatch/space-sdk` 为 Muse Space 运行时依赖，在 Muse 环境中构建运行；用户文件数据（app.db、blobs）未包含在仓库中。
+
+## 一键安装
+
+一条命令克隆并安装依赖（私有仓库需先 `gh auth login`）：
+
+```bash
+gh repo clone zerog666/caicaizi-cloud && cd caicaizi-cloud && bash install.sh
+```
+
+或直接运行仓库里的 `install.sh`，它会自动克隆代码、检测并安装 bun、安装依赖。
