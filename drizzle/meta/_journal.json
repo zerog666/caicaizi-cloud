@@ -22,6 +22,13 @@
       "when": 1798126172149,
       "tag": "0003_add_note_to_nodes",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1798159080058,
+      "tag": "0004_collaborator_access",
+      "breakpoints": true
     }
   ]
 }

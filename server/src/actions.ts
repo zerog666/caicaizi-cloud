@@ -7,6 +7,10 @@ import * as schema from "./schema";
 
 type NodeRow = typeof schema.nodes.$inferSelect;
 
+/** Collaborator access level: 全读写 / 只读 / 关闭（不可见）. */
+type CollabAccess = "write" | "read" | "none";
+const collabAccessField = z.enum(["write", "read", "none"]);
+
 const nodeShape = z.object({
   id: z.number(),
   name: z.string(),
@@ -17,22 +21,32 @@ const nodeShape = z.object({
   note: z.string(),
   starred: z.boolean(),
   trashed: z.boolean(),
+  /** Per-item override; null inherits from ancestor folder / global. */
+  collabAccess: collabAccessField.nullable(),
+  /** Access collaborators effectively have on this item. */
+  effectiveCollabAccess: collabAccessField,
   createdAt: z.string(),
   modifiedAt: z.string(),
   accessedAt: z.string().nullable(),
 });
 
-function toNode(row: NodeRow): z.infer<typeof nodeShape> {
+function toNode(
+  row: NodeRow,
+  effectiveCollabAccess: CollabAccess,
+  parentId: number | null = row.parentId,
+): z.infer<typeof nodeShape> {
   return {
     id: row.id,
     name: row.name,
     kind: row.kind,
-    parentId: row.parentId,
+    parentId,
     mimeType: row.mimeType,
     size: row.size,
     note: row.note,
     starred: row.starred === 1,
     trashed: row.trashed === 1,
+    collabAccess: row.collabAccess,
+    effectiveCollabAccess,
     createdAt: row.createdAt.toISOString(),
     modifiedAt: row.modifiedAt.toISOString(),
     accessedAt: row.accessedAt ? row.accessedAt.toISOString() : null,
@@ -41,6 +55,93 @@ function toNode(row: NodeRow): z.infer<typeof nodeShape> {
 
 async function allNodes(ctx: Ctx): Promise<NodeRow[]> {
   return ctx.db<typeof schema>().select().from(schema.nodes);
+}
+
+/* ---------------- collaborator permissions ----------------
+ * The owner (ctx.viewer.isOwner) always has full access. Everyone else —
+ * a connection using the page, a connection's Muse, the owner's Muse acting
+ * for a connection, share-link guests — is a collaborator governed by:
+ *   per-item override ?? nearest ancestor folder's override ?? global.
+ * "write" = view/download/modify, "read" = view/download only,
+ * "none" = invisible (a separately opened descendant still shows).
+ */
+function isOwner(ctx: Ctx): boolean {
+  // Only a verified owner viewer counts. Collaborators, share-link guests,
+  // the owner's Muse acting for a connection, and callers with no viewer
+  // at all are all restricted to their collaborator access level.
+  return ctx.viewer?.isOwner === true;
+}
+
+async function globalCollabAccess(ctx: Ctx): Promise<CollabAccess> {
+  const [row] = await ctx
+    .db<typeof schema>()
+    .select()
+    .from(schema.collabSettings)
+    .where(eq(schema.collabSettings.id, 1));
+  return row?.globalAccess ?? "write";
+}
+
+/** Effective collaborator access for every row, keyed by node id. */
+function effectiveAccessMap(rows: NodeRow[], global: CollabAccess): Map<number, CollabAccess> {
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const cache = new Map<number, CollabAccess>();
+  const resolve = (row: NodeRow, seen: Set<number>): CollabAccess => {
+    const cached = cache.get(row.id);
+    if (cached) return cached;
+    let access: CollabAccess;
+    if (row.collabAccess) {
+      access = row.collabAccess;
+    } else {
+      const parent = row.parentId ? byId.get(row.parentId) : undefined;
+      access = parent && !seen.has(parent.id) ? resolve(parent, new Set(seen).add(row.id)) : global;
+    }
+    cache.set(row.id, access);
+    return access;
+  };
+  for (const row of rows) resolve(row, new Set());
+  return cache;
+}
+
+interface AccessContext {
+  owner: boolean;
+  global: CollabAccess;
+  rows: NodeRow[];
+  effective: Map<number, CollabAccess>;
+}
+
+async function accessContext(ctx: Ctx): Promise<AccessContext> {
+  const [rows, global] = await Promise.all([allNodes(ctx), globalCollabAccess(ctx)]);
+  return { owner: isOwner(ctx), global, rows, effective: effectiveAccessMap(rows, global) };
+}
+
+function requireOwner(ctx: Ctx): void {
+  if (!isOwner(ctx)) throw new Error("只有云盘主人可以设置协作者权限。");
+}
+
+/** Collaborators need "write" on the item itself to modify it. */
+function requireWrite(access: AccessContext, row: NodeRow): void {
+  if (access.owner) return;
+  const level = access.effective.get(row.id) ?? access.global;
+  if (level === "none") throw new Error("文件不存在，可能已被删除。");
+  if (level !== "write") throw new Error("协作者权限为只读，不能修改这个项目。");
+}
+
+/** Creating / moving into a folder needs "write" on that folder (or global at root). */
+function requireWriteInFolder(access: AccessContext, parentId: number | null): void {
+  if (access.owner) return;
+  if (parentId === null) {
+    if (access.global !== "write") throw new Error("协作者权限不是全读写，不能在这里新建或移动项目。");
+    return;
+  }
+  const parent = access.rows.find((r) => r.id === parentId);
+  if (!parent || parent.kind !== "folder") throw new Error("目标文件夹不存在。");
+  requireWrite(access, parent);
+}
+
+/** Serialize a freshly written row with its current effective access. */
+async function toNodeOut(ctx: Ctx, row: NodeRow): Promise<z.infer<typeof nodeShape>> {
+  const access = await accessContext(ctx);
+  return toNode(row, access.effective.get(row.id) ?? access.global);
 }
 
 /** id plus every descendant id. */
@@ -64,11 +165,29 @@ async function requireNode(ctx: Ctx, id: number): Promise<NodeRow> {
   return row;
 }
 
-/** "name", "name (1)", "name (2)"… like Drive does on collisions. */
-function uniqueName(rows: NodeRow[], parentId: number | null, name: string, excludeId?: number): string {
+/**
+ * "name", "name (1)", "name (2)"… like Drive does on collisions.
+ * For collaborators, items closed to them ("none") do not count as taken:
+ * otherwise a " (1)" suffix would reveal that a hidden item with the
+ * guessed name exists. (Rows just created/moved in the same batch have no
+ * entry in the effective map yet and do count — the caller knows them.)
+ */
+function uniqueName(
+  access: AccessContext,
+  rows: NodeRow[],
+  parentId: number | null,
+  name: string,
+  excludeId?: number,
+): string {
   const taken = new Set(
     rows
-      .filter((r) => r.parentId === parentId && r.trashed === 0 && r.id !== excludeId)
+      .filter(
+        (r) =>
+          r.parentId === parentId &&
+          r.trashed === 0 &&
+          r.id !== excludeId &&
+          (access.owner || access.effective.get(r.id) !== "none"),
+      )
       .map((r) => r.name),
   );
   if (!taken.has(name)) return name;
@@ -81,28 +200,122 @@ function uniqueName(rows: NodeRow[], parentId: number | null, name: string, excl
   }
 }
 
+/**
+ * Uploads carry a caller-claimed MIME type. Only inert types that the
+ * preview actually renders keep theirs; active content (HTML, SVG,
+ * XHTML, scripts, …) and everything else is stored as
+ * application/octet-stream, in both the blob content type and the node's
+ * mimeType, so downloading it can never serve it inline as a page.
+ * HTML/SVG files still preview in the client (textarea / <img>) by
+ * extension, which cannot execute their scripts.
+ */
+function safeMimeType(raw: string): string {
+  const mime = (raw.split(";")[0] ?? "").trim().toLowerCase();
+  if (
+    /^image\/(png|jpe?g|gif|webp|bmp|avif|heic|heif|tiff|x-icon|vnd\.microsoft\.icon)$/.test(mime)
+  ) {
+    return mime;
+  }
+  if (/^(video|audio)\/[a-z0-9][a-z0-9.+-]*$/.test(mime)) return mime;
+  if (["application/pdf", "text/plain", "text/markdown", "text/csv"].includes(mime)) return mime;
+  return "application/octet-stream";
+}
+
 const nameField = z.string().trim().min(1, "名称不能为空").max(255, "名称太长了");
 const parentField = z.number().int().positive().nullable();
 
 export const Actions = {
   listNodes: defineAction({
-    description: "列出云盘中的全部文件和文件夹（含回收站），以及已用存储空间。",
+    description: "列出云盘中的文件和文件夹（含回收站）及已用存储空间；协作者只能看到对自己开放的项目。",
     request: z.object({}),
     response: z.object({
       nodes: z.array(nodeShape),
       storageUsed: z.number(),
+      isOwner: z.boolean(),
+      /** Global collaborator access; null for collaborators themselves. */
+      globalCollabAccess: collabAccessField.nullable(),
+      /** Effective collaborator access at the root, for create/upload gating. */
+      rootCollabAccess: collabAccessField,
     }),
     async handler(ctx) {
-      const rows = await allNodes(ctx);
+      const access = await accessContext(ctx);
+      const byId = new Map(access.rows.map((r) => [r.id, r]));
+      // Collaborators never receive "none" items. A separately opened item
+      // inside a closed folder is re-parented to its nearest visible
+      // ancestor (or root) so the closed folder's name stays hidden.
+      const visible = access.rows.filter(
+        (r) => access.owner || access.effective.get(r.id) !== "none",
+      );
+      const visibleIds = new Set(visible.map((r) => r.id));
+      const shownParent = (row: NodeRow): number | null => {
+        if (access.owner) return row.parentId;
+        let cur = row.parentId ? byId.get(row.parentId) : undefined;
+        const seen = new Set<number>();
+        while (cur && !visibleIds.has(cur.id) && !seen.has(cur.id)) {
+          seen.add(cur.id);
+          cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+        }
+        return cur && visibleIds.has(cur.id) ? cur.id : null;
+      };
       const seen = new Set<string>();
       let storageUsed = 0;
-      for (const row of rows) {
+      for (const row of visible) {
         if (row.kind === "file" && row.blobKey && !seen.has(row.blobKey)) {
           seen.add(row.blobKey);
           storageUsed += row.size;
         }
       }
-      return { nodes: rows.map(toNode), storageUsed };
+      return {
+        nodes: visible.map((r) =>
+          toNode(r, access.effective.get(r.id) ?? access.global, shownParent(r)),
+        ),
+        storageUsed,
+        isOwner: access.owner,
+        globalCollabAccess: access.owner ? access.global : null,
+        rootCollabAccess: access.global,
+      };
+    },
+  }),
+
+  setGlobalCollabAccess: defineAction({
+    description: "设置协作者全局权限：全读写、只读或关闭（单独设置的项目除外）。仅主人可用。",
+    request: z.object({ access: collabAccessField }),
+    response: z.object({ ok: z.boolean(), globalCollabAccess: collabAccessField }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      await ctx
+        .db<typeof schema>()
+        .insert(schema.collabSettings)
+        .values({ id: 1, globalAccess: args.access })
+        .onConflictDoUpdate({
+          target: schema.collabSettings.id,
+          set: { globalAccess: args.access },
+        });
+      ctx.invalidateQueries();
+      return { ok: true, globalCollabAccess: args.access };
+    },
+  }),
+
+  setNodeCollabAccess: defineAction({
+    description: "单独设置某个文件/文件夹的协作者权限（全读写/只读/关闭），或传 null 恢复跟随上级/全局。仅主人可用。",
+    request: z.object({
+      id: z.number().int().positive(),
+      access: collabAccessField.nullable(),
+    }),
+    response: z.object({ node: nodeShape }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      await requireNode(ctx, args.id);
+      const [updated] = await ctx
+        .db<typeof schema>()
+        .update(schema.nodes)
+        .set({ collabAccess: args.access })
+        .where(eq(schema.nodes.id, args.id))
+        .returning();
+      if (!updated) throw new Error("设置协作者权限失败。");
+      const access = await accessContext(ctx);
+      ctx.invalidateQueries();
+      return { node: toNode(updated, access.effective.get(updated.id) ?? access.global) };
     },
   }),
 
@@ -112,15 +325,17 @@ export const Actions = {
     response: z.object({ node: nodeShape }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const rows = await allNodes(ctx);
-      const name = uniqueName(rows, args.parentId, args.name);
+      const access = await accessContext(ctx);
+      requireWriteInFolder(access, args.parentId);
+      const rows = access.rows;
+      const name = uniqueName(access, rows, args.parentId, args.name);
       const [inserted] = await db
         .insert(schema.nodes)
         .values({ name, kind: "folder", parentId: args.parentId })
         .returning();
       if (!inserted) throw new Error("新建文件夹失败。");
       ctx.invalidateQueries();
-      return { node: toNode(inserted) };
+      return { node: await toNodeOut(ctx, inserted) };
     },
   }),
 
@@ -134,8 +349,10 @@ export const Actions = {
     response: z.object({ node: nodeShape }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const rows = await allNodes(ctx);
-      const name = uniqueName(rows, args.parentId, args.name);
+      const access = await accessContext(ctx);
+      requireWriteInFolder(access, args.parentId);
+      const rows = access.rows;
+      const name = uniqueName(access, rows, args.parentId, args.name);
       const blobKey = `files/${crypto.randomUUID()}`;
       const bytes = new TextEncoder().encode(args.content);
       await ctx.blobs.put(blobKey, bytes, { contentType: "text/plain; charset=utf-8" });
@@ -152,7 +369,7 @@ export const Actions = {
         .returning();
       if (!inserted) throw new Error("新建文件失败。");
       ctx.invalidateQueries();
-      return { node: toNode(inserted) };
+      return { node: await toNodeOut(ctx, inserted) };
     },
   }),
 
@@ -167,12 +384,15 @@ export const Actions = {
     response: z.object({ node: nodeShape }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      const access = await accessContext(ctx);
+      requireWriteInFolder(access, args.parentId);
       const bytes = Uint8Array.from(atob(args.dataBase64), (c) => c.charCodeAt(0));
-      const rows = await allNodes(ctx);
-      const name = uniqueName(rows, args.parentId, args.name);
+      const rows = access.rows;
+      const name = uniqueName(access, rows, args.parentId, args.name);
+      const mimeType = safeMimeType(args.mimeType);
       const blobKey = `files/${crypto.randomUUID()}`;
       await ctx.blobs.put(blobKey, bytes, {
-        contentType: args.mimeType || "application/octet-stream",
+        contentType: mimeType.startsWith("text/") ? `${mimeType}; charset=utf-8` : mimeType,
       });
       const [inserted] = await db
         .insert(schema.nodes)
@@ -181,13 +401,13 @@ export const Actions = {
           kind: "file",
           parentId: args.parentId,
           blobKey,
-          mimeType: args.mimeType,
+          mimeType,
           size: bytes.byteLength,
         })
         .returning();
       if (!inserted) throw new Error("上传失败。");
       ctx.invalidateQueries();
-      return { node: toNode(inserted) };
+      return { node: await toNodeOut(ctx, inserted) };
     },
   }),
 
@@ -197,13 +417,20 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), size: z.number() }),
     async handler(ctx, args) {
       const row = await requireNode(ctx, args.id);
+      const access = await accessContext(ctx);
+      requireWrite(access, row);
       if (row.kind !== "file" || !row.blobKey) throw new Error("这个文件不能在线编辑。");
       const bytes = new TextEncoder().encode(args.content);
-      await ctx.blobs.put(row.blobKey, bytes, { contentType: "text/plain; charset=utf-8" });
+      // Copies share a blobKey; never overwrite a shared blob in place, or
+      // editing one copy would alter another copy the editor may not even
+      // be allowed to see. Write to a fresh blob for this node instead.
+      const shared = access.rows.some((r) => r.id !== row.id && r.blobKey === row.blobKey);
+      const blobKey = shared ? `files/${crypto.randomUUID()}` : row.blobKey;
+      await ctx.blobs.put(blobKey, bytes, { contentType: "text/plain; charset=utf-8" });
       await ctx
         .db<typeof schema>()
         .update(schema.nodes)
-        .set({ size: bytes.byteLength, modifiedAt: new Date() })
+        .set({ blobKey, size: bytes.byteLength, modifiedAt: new Date() })
         .where(eq(schema.nodes.id, args.id));
       ctx.invalidateQueries();
       return { ok: true, size: bytes.byteLength };
@@ -217,8 +444,10 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const row = await requireNode(ctx, args.id);
-      const rows = await allNodes(ctx);
-      const name = uniqueName(rows, row.parentId, args.name, row.id);
+      const access = await accessContext(ctx);
+      requireWrite(access, row);
+      const rows = access.rows;
+      const name = uniqueName(access, rows, row.parentId, args.name, row.id);
       const [updated] = await db
         .update(schema.nodes)
         .set({ name, modifiedAt: new Date() })
@@ -226,7 +455,61 @@ export const Actions = {
         .returning();
       if (!updated) throw new Error("重命名失败。");
       ctx.invalidateQueries();
-      return { node: toNode(updated) };
+      return { node: await toNodeOut(ctx, updated) };
+    },
+  }),
+
+  batchRename: defineAction({
+    description: "批量重命名多个文件或文件夹；任一新名称与同目录现有项目重名时整批不执行。",
+    request: z.object({
+      items: z
+        .array(z.object({ id: z.number().int().positive(), name: nameField }))
+        .min(1)
+        .max(500),
+    }),
+    response: z.object({ ok: z.boolean(), renamed: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const access = await accessContext(ctx);
+      const rows = access.rows;
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      const batchIds = new Set(args.items.map((i) => i.id));
+      if (batchIds.size !== args.items.length) throw new Error("批量重命名列表中有重复项目。");
+      // Validate everything before writing anything.
+      const finalNames = new Map<string, number>();
+      for (const item of args.items) {
+        const row = byId.get(item.id);
+        if (!row) throw new Error("有项目不存在，可能已被删除。");
+        requireWrite(access, row);
+        if (row.trashed === 1) throw new Error(`“${row.name}”在回收站中，不能重命名。`);
+        const key = `${row.parentId ?? "root"} ${item.name}`;
+        if (finalNames.has(key)) throw new Error(`新名称“${item.name}”在所选项目中重复。`);
+        finalNames.set(key, item.id);
+        // Items closed to collaborators don't clash: reporting one would
+        // confirm a hidden item's exact name.
+        const clash = rows.find(
+          (r) =>
+            !batchIds.has(r.id) &&
+            r.trashed === 0 &&
+            r.parentId === row.parentId &&
+            r.name === item.name &&
+            (access.owner || access.effective.get(r.id) !== "none"),
+        );
+        if (clash) throw new Error(`名称“${item.name}”已被同目录下的项目占用。`);
+      }
+      const now = new Date();
+      let renamed = 0;
+      for (const item of args.items) {
+        const row = byId.get(item.id);
+        if (!row || row.name === item.name) continue;
+        await db
+          .update(schema.nodes)
+          .set({ name: item.name, modifiedAt: now })
+          .where(eq(schema.nodes.id, item.id));
+        renamed++;
+      }
+      ctx.invalidateQueries();
+      return { ok: true, renamed };
     },
   }),
 
@@ -238,7 +521,8 @@ export const Actions = {
     }),
     response: z.object({ node: nodeShape }),
     async handler(ctx, args) {
-      await requireNode(ctx, args.id);
+      const row = await requireNode(ctx, args.id);
+      requireWrite(await accessContext(ctx), row);
       const [updated] = await ctx
         .db<typeof schema>()
         .update(schema.nodes)
@@ -247,7 +531,7 @@ export const Actions = {
         .returning();
       if (!updated) throw new Error("保存备注失败。");
       ctx.invalidateQueries();
-      return { node: toNode(updated) };
+      return { node: await toNodeOut(ctx, updated) };
     },
   }),
 
@@ -258,7 +542,14 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const row = await requireNode(ctx, args.id);
-      const rows = await allNodes(ctx);
+      const access = await accessContext(ctx);
+      const rows = access.rows;
+      // Moving a folder moves everything inside it, hidden items included.
+      for (const id of subtreeIds(rows, row.id)) {
+        const item = rows.find((r) => r.id === id);
+        if (item) requireWrite(access, item);
+      }
+      requireWriteInFolder(access, args.parentId);
       if (args.parentId !== null) {
         if (subtreeIds(rows, row.id).includes(args.parentId)) {
           throw new Error("不能把文件夹移动到它自己里面。");
@@ -266,7 +557,7 @@ export const Actions = {
         const target = rows.find((r) => r.id === args.parentId);
         if (!target || target.kind !== "folder") throw new Error("目标文件夹不存在。");
       }
-      const name = uniqueName(rows, args.parentId, row.name, row.id);
+      const name = uniqueName(access, rows, args.parentId, row.name, row.id);
       const [updated] = await db
         .update(schema.nodes)
         .set({ parentId: args.parentId, name, modifiedAt: new Date() })
@@ -274,7 +565,7 @@ export const Actions = {
         .returning();
       if (!updated) throw new Error("移动失败。");
       ctx.invalidateQueries();
-      return { node: toNode(updated) };
+      return { node: await toNodeOut(ctx, updated) };
     },
   }),
 
@@ -285,12 +576,19 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const row = await requireNode(ctx, args.id);
+      const access = await accessContext(ctx);
+      requireWrite(access, row);
       if (row.kind !== "file") throw new Error("文件夹不能直接制作副本。");
-      const rows = await allNodes(ctx);
+      // The copy lands in the same folder: planting a new item there needs
+      // write access on that folder too, not just on the source file (a
+      // separately opened file inside a read-only/closed folder must not
+      // let collaborators add content to that folder).
+      requireWriteInFolder(access, row.parentId);
+      const rows = access.rows;
       const dot = row.name.lastIndexOf(".");
       const copyName =
         dot > 0 ? `${row.name.slice(0, dot)} 的副本${row.name.slice(dot)}` : `${row.name} 的副本`;
-      const name = uniqueName(rows, row.parentId, copyName);
+      const name = uniqueName(access, rows, row.parentId, copyName);
       const [inserted] = await db
         .insert(schema.nodes)
         .values({
@@ -301,11 +599,133 @@ export const Actions = {
           mimeType: row.mimeType,
           size: row.size,
           note: row.note,
+          collabAccess: row.collabAccess,
         })
         .returning();
       if (!inserted) throw new Error("制作副本失败。");
       ctx.invalidateQueries();
-      return { node: toNode(inserted) };
+      return { node: await toNodeOut(ctx, inserted) };
+    },
+  }),
+
+  batchMove: defineAction({
+    description: "把多个文件/文件夹批量移动到目标文件夹（或根目录）；任一项目无全读写权限时整批不执行。",
+    request: z.object({
+      ids: z.array(z.number().int().positive()).min(1).max(500),
+      parentId: parentField,
+    }),
+    response: z.object({ ok: z.boolean(), moved: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const access = await accessContext(ctx);
+      const rows = access.rows;
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      const uniqueIds = [...new Set(args.ids)];
+      // Drop items already carried along by a selected ancestor folder.
+      const topIds = uniqueIds.filter(
+        (id) => !uniqueIds.some((other) => other !== id && subtreeIds(rows, other).includes(id)),
+      );
+      requireWriteInFolder(access, args.parentId);
+      for (const id of topIds) {
+        const row = byId.get(id);
+        if (!row) throw new Error("有项目不存在，可能已被删除。");
+        // Permission first: a name-bearing error must never reveal an item
+        // that is closed to collaborators.
+        for (const subId of subtreeIds(rows, id)) {
+          const item = byId.get(subId);
+          if (item) requireWrite(access, item);
+        }
+        if (row.trashed === 1) throw new Error(`“${row.name}”在回收站中，不能移动。`);
+        if (args.parentId !== null && subtreeIds(rows, id).includes(args.parentId)) {
+          throw new Error("不能把文件夹移动到它自己里面。");
+        }
+      }
+      // Resolve name collisions against the target folder, including
+      // items moved earlier in this batch.
+      const working = rows.map((r) => ({ ...r }));
+      const now = new Date();
+      let moved = 0;
+      for (const id of topIds) {
+        const row = working.find((r) => r.id === id);
+        if (!row || row.parentId === args.parentId) continue;
+        const name = uniqueName(access, working, args.parentId, row.name, row.id);
+        await db
+          .update(schema.nodes)
+          .set({ parentId: args.parentId, name, modifiedAt: now })
+          .where(eq(schema.nodes.id, id));
+        row.parentId = args.parentId;
+        row.name = name;
+        moved++;
+      }
+      ctx.invalidateQueries();
+      return { ok: true, moved };
+    },
+  }),
+
+  batchCopy: defineAction({
+    description: "把多个文件/文件夹批量复制到目标文件夹（或根目录），文件夹连同内容一起复制；任一项目无全读写权限时整批不执行。",
+    request: z.object({
+      ids: z.array(z.number().int().positive()).min(1).max(500),
+      parentId: parentField,
+    }),
+    response: z.object({ ok: z.boolean(), copied: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const access = await accessContext(ctx);
+      const rows = access.rows;
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      const uniqueIds = [...new Set(args.ids)];
+      const topIds = uniqueIds.filter(
+        (id) => !uniqueIds.some((other) => other !== id && subtreeIds(rows, other).includes(id)),
+      );
+      requireWriteInFolder(access, args.parentId);
+      for (const id of topIds) {
+        const row = byId.get(id);
+        if (!row) throw new Error("有项目不存在，可能已被删除。");
+        // Permission first: a name-bearing error must never reveal an item
+        // that is closed to collaborators.
+        for (const subId of subtreeIds(rows, id)) {
+          const item = byId.get(subId);
+          if (item) requireWrite(access, item);
+        }
+        if (row.trashed === 1) throw new Error(`“${row.name}”在回收站中，不能复制。`);
+        if (args.parentId !== null && subtreeIds(rows, id).includes(args.parentId)) {
+          throw new Error("不能把文件夹复制到它自己里面。");
+        }
+      }
+      const working = rows.map((r) => ({ ...r }));
+      const copyTree = async (row: NodeRow, parentId: number | null, name: string): Promise<void> => {
+        const [inserted] = await db
+          .insert(schema.nodes)
+          .values({
+            name,
+            kind: row.kind,
+            parentId,
+            blobKey: row.blobKey,
+            mimeType: row.mimeType,
+            size: row.size,
+            note: row.note,
+            starred: row.starred,
+            collabAccess: row.collabAccess,
+          })
+          .returning();
+        if (!inserted) throw new Error("复制失败。");
+        working.push(inserted);
+        if (row.kind === "folder") {
+          for (const child of rows.filter((r) => r.parentId === row.id && r.trashed === 0)) {
+            await copyTree(child, inserted.id, child.name);
+          }
+        }
+      };
+      let copied = 0;
+      for (const id of topIds) {
+        const row = byId.get(id);
+        if (!row) continue;
+        await copyTree(row, args.parentId, uniqueName(access, working, args.parentId, row.name));
+        copied++;
+      }
+      ctx.invalidateQueries();
+      return { ok: true, copied };
     },
   }),
 
@@ -314,7 +734,8 @@ export const Actions = {
     request: z.object({ id: z.number().int().positive(), starred: z.boolean() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
-      await requireNode(ctx, args.id);
+      const row = await requireNode(ctx, args.id);
+      requireWrite(await accessContext(ctx), row);
       await ctx
         .db<typeof schema>()
         .update(schema.nodes)
@@ -331,7 +752,12 @@ export const Actions = {
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       await requireNode(ctx, args.id);
-      const rows = await allNodes(ctx);
+      const access = await accessContext(ctx);
+      const rows = access.rows;
+      for (const id of subtreeIds(rows, args.id)) {
+        const item = rows.find((r) => r.id === id);
+        if (item) requireWrite(access, item);
+      }
       await ctx
         .db<typeof schema>()
         .update(schema.nodes)
@@ -349,9 +775,15 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const row = await requireNode(ctx, args.id);
-      const rows = await allNodes(ctx);
+      const access = await accessContext(ctx);
+      const rows = access.rows;
+      for (const id of subtreeIds(rows, args.id)) {
+        const item = rows.find((r) => r.id === id);
+        if (item) requireWrite(access, item);
+      }
       const parent = row.parentId ? rows.find((r) => r.id === row.parentId) : undefined;
       const parentId = parent && parent.trashed === 0 ? row.parentId : null;
+      requireWriteInFolder(access, parentId);
       await db
         .update(schema.nodes)
         .set({ trashed: 0, modifiedAt: new Date() })
@@ -373,8 +805,13 @@ export const Actions = {
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       await requireNode(ctx, args.id);
-      const rows = await allNodes(ctx);
+      const access = await accessContext(ctx);
+      const rows = access.rows;
       const ids = subtreeIds(rows, args.id);
+      for (const id of ids) {
+        const item = rows.find((r) => r.id === id);
+        if (item) requireWrite(access, item);
+      }
       const doomed = rows.filter((r) => ids.includes(r.id));
       const survivors = rows.filter((r) => !ids.includes(r.id));
       const survivorKeys = new Set(survivors.map((r) => r.blobKey).filter(Boolean));
@@ -394,6 +831,7 @@ export const Actions = {
     request: z.object({}),
     response: z.object({ ok: z.boolean(), deleted: z.number() }),
     async handler(ctx) {
+      if (!isOwner(ctx)) throw new Error("只有云盘主人可以清空回收站。");
       const rows = await allNodes(ctx);
       const doomed = rows.filter((r) => r.trashed === 1);
       if (doomed.length === 0) return { ok: true, deleted: 0 };
@@ -415,18 +853,26 @@ export const Actions = {
   }),
 
   getFileUrl: defineAction({
-    description: "获取文件的预览/下载地址，并记录最近访问时间。",
-    request: z.object({ id: z.number().int().positive() }),
+    description: "获取文件的预览/下载地址，并记录最近访问时间（缩略图加载传 recordAccess=false，不算访问）。",
+    request: z.object({
+      id: z.number().int().positive(),
+      recordAccess: z.boolean().optional(),
+    }),
     response: z.object({ url: z.string() }),
     async handler(ctx, args) {
       const row = await requireNode(ctx, args.id);
+      const access = await accessContext(ctx);
+      const level = access.effective.get(row.id) ?? access.global;
+      if (!access.owner && level === "none") throw new Error("文件不存在，可能已被删除。");
       if (row.kind !== "file" || !row.blobKey) throw new Error("这个项目没有可下载的内容。");
       const url = await ctx.blobs.getUrl(row.blobKey);
-      await ctx
-        .db<typeof schema>()
-        .update(schema.nodes)
-        .set({ accessedAt: new Date() })
-        .where(eq(schema.nodes.id, args.id));
+      if (args.recordAccess !== false && (access.owner || level === "write")) {
+        await ctx
+          .db<typeof schema>()
+          .update(schema.nodes)
+          .set({ accessedAt: new Date() })
+          .where(eq(schema.nodes.id, args.id));
+      }
       return { url };
     },
   }),

@@ -11,6 +11,9 @@ export const nodes = sqliteTable("nodes", {
   note: text("note").notNull().default(""),
   starred: integer("starred").notNull().default(0),
   trashed: integer("trashed").notNull().default(0),
+  // Per-item collaborator access override; null inherits from the nearest
+  // ancestor folder, then the global setting.
+  collabAccess: text("collab_access", { enum: ["write", "read", "none"] }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -18,4 +21,12 @@ export const nodes = sqliteTable("nodes", {
     .notNull()
     .$defaultFn(() => new Date()),
   accessedAt: integer("accessed_at", { mode: "timestamp_ms" }),
+});
+
+/** Single-row global collaborator access setting (id = 1). */
+export const collabSettings = sqliteTable("collab_settings", {
+  id: integer("id").primaryKey(),
+  globalAccess: text("global_access", { enum: ["write", "read", "none"] })
+    .notNull()
+    .default("write"),
 });
