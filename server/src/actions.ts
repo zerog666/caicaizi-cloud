@@ -482,7 +482,7 @@ export const Actions = {
         if (!row) throw new Error("有项目不存在，可能已被删除。");
         requireWrite(access, row);
         if (row.trashed === 1) throw new Error(`“${row.name}”在回收站中，不能重命名。`);
-        const key = `${row.parentId ?? "root"} ${item.name}`;
+        const key = `${row.parentId ?? "root"}\u0000${item.name}`;
         if (finalNames.has(key)) throw new Error(`新名称“${item.name}”在所选项目中重复。`);
         finalNames.set(key, item.id);
         // Items closed to collaborators don't clash: reporting one would

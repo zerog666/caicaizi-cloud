@@ -54,6 +54,7 @@ const PATHS: Record<string, string> = {
   selectAll:
     "M19 3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.11 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-9 14l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z",
   chevron: "M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z",
+  chevronLeft: "M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z",
   sort: "M16 17.01V10h-2v7.01h-3L15 21l4-3.99h-3zM9 3L5 6.99h3V14h2V6.99h3L9 3z",
   info: "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z",
   doc: "M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z",
@@ -319,6 +320,25 @@ export function App() {
       return a.modifiedAt.localeCompare(b.modifiedAt) * dir;
     });
   }, [nodes, view, folderId, search, sortKey, sortAsc, byId]);
+
+  /**
+   * Images in the same folder as the previewed one, in the current sort
+   * order — the sequence continuous preview (swipe / 上一张 / 下一张)
+   * walks through, whichever view the image was opened from.
+   */
+  const previewSiblings = useMemo(() => {
+    if (!preview || !isImageNode(preview)) return [];
+    const dir = sortAsc ? 1 : -1;
+    return nodes
+      .filter((n) => !n.trashed && n.parentId === preview.parentId && isImageNode(n))
+      .sort((a, b) => {
+        if (sortKey === "name") return a.name.localeCompare(b.name, "zh-CN") * dir;
+        if (sortKey === "size") return (a.size - b.size) * dir;
+        return a.modifiedAt.localeCompare(b.modifiedAt) * dir;
+      });
+  }, [preview, nodes, sortKey, sortAsc]);
+  /** Freshest copy of the previewed node (renames etc. while it is open). */
+  const previewNode = preview ? (byId.get(preview.id) ?? preview) : null;
 
   const selectedNodes = useMemo(() => nodes.filter((n) => selected.has(n.id)), [nodes, selected]);
   /** Selected items in current list order — batch-rename numbering follows it. */
@@ -1393,12 +1413,14 @@ export function App() {
       )}
 
       {/* ------- preview ------- */}
-      {preview && (
+      {previewNode && (
         <Preview
-          node={preview}
-          canEdit={canModify(preview)}
+          node={previewNode}
+          siblings={previewSiblings}
+          onNavigate={(node) => setPreview(node)}
+          canEdit={canModify(previewNode)}
           onClose={() => { setPreview(null); invalidate(); }}
-          onDownload={() => void download(preview)}
+          onDownload={() => void download(previewNode)}
           showToast={showToast}
         />
       )}
@@ -2616,17 +2638,23 @@ function DetailsDialog({
 /* ---------------- preview ---------------- */
 function Preview({
   node,
+  siblings,
+  onNavigate,
   canEdit,
   onClose,
   onDownload,
   showToast,
 }: {
   node: NodeT;
+  /** Same-folder images in display order; empty for non-image previews. */
+  siblings: NodeT[];
+  onNavigate: (node: NodeT) => void;
   canEdit: boolean;
   onClose: () => void;
   onDownload: () => void;
   showToast: (msg: string) => void;
 }) {
+  const queryClient = useQueryClient();
   const urlQuery = useQuery({
     queryKey: ["fileUrl", node.id],
     queryFn: () => api.getFileUrl({ id: node.id }),
@@ -2646,6 +2674,96 @@ function Preview({
   const isText =
     node.mimeType.startsWith("text/") ||
     ["txt", "md", "json", "csv", "log", "js", "ts", "tsx", "py", "html", "htm", "xhtml", "css", "xml", "yml", "yaml"].includes(ext);
+
+  /* ---- continuous image preview: 上一张 / 下一张 within the folder ---- */
+  const imageIndex = siblings.findIndex((n) => n.id === node.id);
+  const imageTotal = siblings.length;
+  const prevNode = imageIndex > 0 ? siblings[imageIndex - 1] : undefined;
+  const nextNode =
+    imageIndex >= 0 && imageIndex < imageTotal - 1 ? siblings[imageIndex + 1] : undefined;
+  const goPrev = () => { if (prevNode) onNavigate(prevNode); };
+  const goNext = () => { if (nextNode) onNavigate(nextNode); };
+
+  /* Keyboard ←/→ switch images (the app-level shortcut handler already
+     stands down while a preview is open). */
+  useEffect(() => {
+    if (!isImage || imageTotal < 2) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "ArrowLeft" && prevNode) {
+        e.preventDefault();
+        onNavigate(prevNode);
+      } else if (e.key === "ArrowRight" && nextNode) {
+        e.preventDefault();
+        onNavigate(nextNode);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isImage, imageTotal, prevNode, nextNode, onNavigate]);
+
+  /* Preload the neighbouring images (URL into the query cache, bytes into
+     the browser cache) so swiping to them renders instantly. Neighbours
+     are fetched with recordAccess=false: merely being next in line is not
+     a view, so they must not jump to the top of 最近. */
+  useEffect(() => {
+    if (!isImage) return;
+    for (const neighbor of [prevNode, nextNode]) {
+      if (!neighbor) continue;
+      void queryClient
+        .prefetchQuery({
+          queryKey: ["fileUrl", neighbor.id],
+          queryFn: () => api.getFileUrl({ id: neighbor.id, recordAccess: false }),
+          staleTime: Infinity,
+        })
+        .then(() => {
+          const data = queryClient.getQueryData<{ url: string }>(["fileUrl", neighbor.id]);
+          if (data?.url) {
+            const img = new Image();
+            img.src = data.url;
+          }
+        })
+        .catch(() => undefined);
+    }
+  }, [isImage, prevNode, nextNode, queryClient]);
+
+  /* A navigated-to image serves its URL from the preload cache, so its
+     urlQuery never runs and never records the view. Record it explicitly
+     (the first-opened image is already recorded by its own urlQuery). */
+  const firstPreviewId = useRef(node.id);
+  useEffect(() => {
+    if (!isImage || node.id === firstPreviewId.current) return;
+    void api.getFileUrl({ id: node.id }).catch(() => undefined);
+  }, [isImage, node.id]);
+
+  /* Swipe left/right (touch, or mouse drag) to switch images. Vertical
+     movement stays a scroll (touch-pan-y on the container); a second
+     finger (pinch) cancels the gesture. Swipes starting on a button are
+     left to that button so a tap can never navigate twice. */
+  const swipeStart = useRef<{ x: number; y: number; t: number } | null>(null);
+  const activePointers = useRef(0);
+  const onSwipePointerDown = (e: ReactPointerEvent) => {
+    if ((e.target as HTMLElement).closest("button")) return;
+    activePointers.current += 1;
+    swipeStart.current =
+      activePointers.current > 1 ? null : { x: e.clientX, y: e.clientY, t: Date.now() };
+  };
+  const onSwipePointerUp = (e: ReactPointerEvent) => {
+    activePointers.current = Math.max(0, activePointers.current - 1);
+    const start = swipeStart.current;
+    swipeStart.current = null;
+    if (!start || activePointers.current > 0) return;
+    const dx = e.clientX - start.x;
+    const dy = e.clientY - start.y;
+    if (Date.now() - start.t > 1000) return;
+    if (Math.abs(dx) < 48 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+    if (dx < 0) goNext();
+    else goPrev();
+  };
+  const onSwipePointerCancel = () => {
+    activePointers.current = Math.max(0, activePointers.current - 1);
+    swipeStart.current = null;
+  };
 
   const [text, setText] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -2682,6 +2800,11 @@ function Preview({
         </button>
         <NodeIcon node={node} size={24} />
         <p className="min-w-0 flex-1 truncate text-base">{node.name}</p>
+        {isImage && imageIndex >= 0 && (
+          <span className="shrink-0 text-sm tabular-nums text-white/70">
+            {imageIndex + 1}/{imageTotal}
+          </span>
+        )}
         {isText && dirty && (
           <button
             type="button"
@@ -2701,7 +2824,18 @@ function Preview({
         </button>
       </div>
 
-      <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto px-3 pb-safe md:px-8">
+      <div
+        className={`relative flex min-h-0 flex-1 items-center justify-center overflow-auto px-3 pb-safe md:px-8 ${
+          isImage && imageTotal > 1 ? "touch-pan-y select-none [-webkit-touch-callout:none]" : ""
+        }`}
+        {...(isImage && imageTotal > 1
+          ? {
+              onPointerDown: onSwipePointerDown,
+              onPointerUp: onSwipePointerUp,
+              onPointerCancel: onSwipePointerCancel,
+            }
+          : {})}
+      >
         {urlQuery.isPending ? (
           <p className="text-white/70">正在加载预览…</p>
         ) : urlQuery.isError || !url ? (
@@ -2712,7 +2846,13 @@ function Preview({
             </button>
           </div>
         ) : isImage ? (
-          <img src={url} alt={node.name} className="max-h-full max-w-full rounded-lg object-contain" />
+          <img
+            key={node.id}
+            src={url}
+            alt={node.name}
+            draggable={false}
+            className="max-h-full max-w-full rounded-lg object-contain"
+          />
         ) : isPdf ? (
           <div className="h-full w-full max-w-4xl overflow-hidden rounded-lg bg-white">
             <PdfViewer
@@ -2765,6 +2905,28 @@ function Preview({
               <Icon name="download" size={18} /> 下载（{fmtSize(node.size)}）
             </button>
           </div>
+        )}
+        {isImage && imageTotal > 1 && (
+          <>
+            <button
+              type="button"
+              aria-label="上一张图片"
+              disabled={!prevNode}
+              onClick={goPrev}
+              className="absolute left-2 top-1/2 z-10 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/40 text-white hover:bg-black/60 active:bg-black/60 disabled:pointer-events-none disabled:opacity-25 md:left-4"
+            >
+              <Icon name="chevronLeft" size={26} />
+            </button>
+            <button
+              type="button"
+              aria-label="下一张图片"
+              disabled={!nextNode}
+              onClick={goNext}
+              className="absolute right-2 top-1/2 z-10 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/40 text-white hover:bg-black/60 active:bg-black/60 disabled:pointer-events-none disabled:opacity-25 md:right-4"
+            >
+              <Icon name="chevron" size={26} />
+            </button>
+          </>
         )}
       </div>
     </div>
