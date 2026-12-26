@@ -29,6 +29,13 @@
       "when": 1798159080058,
       "tag": "0004_collaborator_access",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1798261302711,
+      "tag": "0005_upload_sessions_chunks",
+      "breakpoints": true
     }
   ]
 }

@@ -11,7 +11,7 @@ const FIELDS = actionFields<typeof Actions>();
 type NodeT = ApiResponse<typeof api, "listNodes">["nodes"][number];
 type View = "drive" | "recent" | "starred" | "trash";
 type Layout = "grid" | "list";
-type SortKey = "name" | "modified" | "size";
+type SortKey = "name" | "size" | "modified" | "type";
 type Dialog =
   | { type: "folder" }
   | { type: "text" }
@@ -27,6 +27,48 @@ type Dialog =
   | null;
 
 const MAX_UPLOAD = 25 * 1024 * 1024;
+/** Upload slice size for the background transfer queue (matches server). */
+const UPLOAD_CHUNK = 512 * 1024;
+/**
+ * Downloads stream through the page so progress is real; past this size the
+ * file goes straight to the browser instead of being buffered in memory.
+ */
+const MAX_STREAM_DOWNLOAD = 64 * 1024 * 1024;
+
+/* ---------------- background transfers ---------------- */
+type TransferStatus = "queued" | "active" | "done" | "error" | "canceled";
+type TransferFilter = "all" | "upload" | "download" | "done" | "failed";
+interface Transfer {
+  id: string;
+  kind: "upload" | "download";
+  name: string;
+  size: number;
+  loaded: number;
+  status: TransferStatus;
+  /** Bytes/sec while active; 0 when unknown. */
+  speed: number;
+  /** Phase note ("正在准备…", "大文件已交给浏览器下载", …). */
+  detail?: string;
+  error?: string;
+}
+interface TransferJob {
+  id: string;
+  kind: "upload" | "download";
+  name: string;
+  size: number;
+  /** Upload payload. */
+  file?: File;
+  targetFolder?: number | null;
+  uploadId?: string;
+  /** Download payload. */
+  nodeId?: number;
+  mimeType?: string;
+  canceled: boolean;
+  abort?: AbortController;
+  lastLoaded: number;
+  lastAt: number;
+  speed: number;
+}
 
 /* ---------------- icons (Material-style paths) ---------------- */
 const PATHS: Record<string, string> = {
@@ -66,6 +108,17 @@ const PATHS: Record<string, string> = {
   shield: "M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm-2 16l-4-4 1.41-1.41L10 14.17l6.59-6.59L18 9l-8 8z",
   dropdown: "M7 10l5 5 5-5z",
   move: "M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2zm5 9.59L11.41 10 10 11.41 13.17 14.58 10 17.75l1.41 1.41L15 15.59V20h2v-6.41h-2z",
+  transfer:
+    "M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46C19.54 15.03 20 13.57 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74C4.46 8.97 4 10.43 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z",
+  image:
+    "M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z",
+  music: "M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z",
+  play: "M8 5v14l11-7z",
+  pause: "M6 19h4V5H6v14zm8-14v14h4V5h-4z",
+  video:
+    "M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z",
+  archive:
+    "M20.54 5.23l-1.39-1.68C18.88 3.21 18.47 3 18 3H6c-.47 0-.88.21-1.15.55L3.46 5.23C3.17 5.57 3 6.02 3 6.5V20c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6.5c0-.48-.17-.93-.46-1.27zM12 17.5L6.5 12H10V4h4v8h3.5L12 17.5z",
 };
 
 function Icon({ name, size = 20, className = "" }: { name: string; size?: number; className?: string }) {
@@ -105,6 +158,119 @@ function fileKind(node: NodeT): FileKind {
   if (mime.startsWith("text/") || ["txt", "md", "log"].includes(ext))
     return { label: "文本", color: "#1a73e8", glyph: "≡" };
   return { label: "文件", color: "#5f6368", glyph: ext ? ext.slice(0, 4).toUpperCase() : "FILE" };
+}
+
+/* ---------------- type filter （类型筛选） ---------------- */
+type TypeFilter = "all" | "folder" | "image" | "audio" | "video" | "document" | "archive" | "other";
+
+const TYPE_OPTIONS: { key: TypeFilter; label: string; icon: string }[] = [
+  { key: "all", label: "全部", icon: "grid" },
+  { key: "folder", label: "文件夹", icon: "folder" },
+  { key: "image", label: "图片", icon: "image" },
+  { key: "audio", label: "音乐", icon: "music" },
+  { key: "video", label: "视频", icon: "video" },
+  { key: "document", label: "文档", icon: "doc" },
+  { key: "archive", label: "压缩包", icon: "archive" },
+  { key: "other", label: "其他", icon: "doc" },
+];
+
+/** Bucket a node into one type-filter category, by MIME type then extension. */
+function typeCategory(node: NodeT): Exclude<TypeFilter, "all"> {
+  if (node.kind === "folder") return "folder";
+  const ext = (node.name.split(".").pop() ?? "").toLowerCase();
+  const mime = node.mimeType;
+  if (mime.startsWith("image/") || ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "heic", "avif"].includes(ext))
+    return "image";
+  if (mime.startsWith("audio/") || ["mp3", "wav", "m4a", "flac", "ogg", "aac", "opus", "wma"].includes(ext))
+    return "audio";
+  if (mime.startsWith("video/") || ["mp4", "mov", "mkv", "webm", "avi", "m4v", "3gp"].includes(ext))
+    return "video";
+  if (
+    ["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "iso"].includes(ext) ||
+    mime.includes("zip") ||
+    mime.includes("compressed") ||
+    mime.includes("archive")
+  )
+    return "archive";
+  if (
+    mime === "application/pdf" ||
+    mime.startsWith("text/") ||
+    mime.includes("word") ||
+    mime.includes("spreadsheet") ||
+    mime.includes("presentation") ||
+    mime.includes("opendocument") ||
+    [
+      "pdf", "doc", "docx", "odt", "rtf", "pages", "txt", "md", "log", "epub",
+      "xls", "xlsx", "csv", "ods", "numbers", "ppt", "pptx", "odp", "key",
+    ].includes(ext)
+  )
+    return "document";
+  return "other";
+}
+
+/* ---------------- sorting （排序：名称/大小/日期/类型 × 升序/降序） ---------------- */
+const SORT_OPTIONS: { key: SortKey; label: string }[] = [
+  { key: "name", label: "名称" },
+  { key: "size", label: "大小" },
+  { key: "modified", label: "日期" },
+  { key: "type", label: "类型" },
+];
+
+/** Category rank for 类型 sorting, in the type-filter menu's order. */
+const TYPE_RANK: Record<Exclude<TypeFilter, "all">, number> = {
+  folder: 0,
+  image: 1,
+  audio: 2,
+  video: 3,
+  document: 4,
+  archive: 5,
+  other: 6,
+};
+
+function extOf(node: NodeT): string {
+  const i = node.name.lastIndexOf(".");
+  return i > 0 ? node.name.slice(i + 1).toLowerCase() : "";
+}
+
+function compareName(a: NodeT, b: NodeT): number {
+  return a.name.localeCompare(b.name, "zh-CN", { numeric: true });
+}
+
+/**
+ * Folders always come first and never mix with files, in either direction;
+ * folders sort among themselves and files among themselves by the chosen
+ * key and direction. Ties fall back to name (same direction).
+ */
+function compareNodes(a: NodeT, b: NodeT, sortKey: SortKey, sortAsc: boolean): number {
+  if (a.kind !== b.kind) return a.kind === "folder" ? -1 : 1;
+  const dir = sortAsc ? 1 : -1;
+  let primary = 0;
+  if (sortKey === "name") primary = compareName(a, b);
+  else if (sortKey === "size") primary = a.size - b.size;
+  else if (sortKey === "modified") primary = a.modifiedAt.localeCompare(b.modifiedAt);
+  else {
+    primary = TYPE_RANK[typeCategory(a)] - TYPE_RANK[typeCategory(b)];
+    if (primary === 0) primary = extOf(a).localeCompare(extOf(b));
+  }
+  if (primary !== 0) return primary * dir;
+  return compareName(a, b) * dir;
+}
+
+const SORT_STORAGE_KEY = "caicaizi-cloud:sort";
+
+function loadSortPref(): { key: SortKey; asc: boolean } {
+  try {
+    const raw = window.localStorage.getItem(SORT_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { key?: unknown; asc?: unknown };
+      if (SORT_OPTIONS.some((o) => o.key === parsed.key)) {
+        return { key: parsed.key as SortKey, asc: parsed.asc !== false };
+      }
+    }
+  } catch {
+    /* storage unavailable (sandboxed iframe) — fall through to default */
+  }
+  return { key: "name", asc: true };
 }
 
 /** Image files get a real thumbnail in grid (icon) mode. */
@@ -157,7 +323,18 @@ function fmtDate(iso: string): string {
   return d.toLocaleDateString("zh-CN", { year: "numeric", month: "numeric", day: "numeric" });
 }
 
-function readAsBase64(file: File): Promise<string> {
+function fmtSpeed(bytesPerSec: number): string {
+  return `${fmtSize(Math.round(bytesPerSec))}/s`;
+}
+
+function fmtEta(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "";
+  if (seconds < 60) return `约剩 ${Math.ceil(seconds)} 秒`;
+  if (seconds < 3600) return `约剩 ${Math.ceil(seconds / 60)} 分钟`;
+  return `约剩 ${(seconds / 3600).toFixed(1)} 小时`;
+}
+
+function readAsBase64(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -212,21 +389,33 @@ export function App() {
   const [folderId, setFolderId] = useState<number | null>(null);
   const [search, setSearch] = useState("");
   const [layout, setLayout] = useState<Layout>("grid");
-  const [sortKey, setSortKey] = useState<SortKey>("name");
-  const [sortAsc, setSortAsc] = useState(true);
+  const [sortPref] = useState(loadSortPref);
+  const [sortKey, setSortKey] = useState<SortKey>(sortPref.key);
+  const [sortAsc, setSortAsc] = useState(sortPref.asc);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SORT_STORAGE_KEY, JSON.stringify({ key: sortKey, asc: sortAsc }));
+    } catch {
+      /* storage unavailable — sorting still works for this session */
+    }
+  }, [sortKey, sortAsc]);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [selectMode, setSelectMode] = useState(false);
   const [menu, setMenu] = useState<{ node: NodeT; x: number; y: number } | null>(null);
   const [newOpen, setNewOpen] = useState(false);
   const [sortOpen, setSortOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
+  const [typeFilter, setTypeFilter] = useState<TypeFilter>("all");
+  const [typeOpen, setTypeOpen] = useState(false);
   // Anchor rect of whichever dropdown is open, for viewport-clamped placement.
   const [menuAnchor, setMenuAnchor] = useState<MenuPlacement | null>(null);
   const [dialog, setDialog] = useState<Dialog>(null);
   const [preview, setPreview] = useState<NodeT | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
-  const [uploads, setUploads] = useState<{ id: number; name: string; status: string }[]>([]);
+  const [transfers, setTransfers] = useState<Transfer[]>([]);
+  const [transferOpen, setTransferOpen] = useState(false);
+  const [transferFilter, setTransferFilter] = useState<TransferFilter>("all");
   // HTML5 drag-and-drop only with a mouse/trackpad: on touch screens
   // draggable cards hijack long-press (drag session / system callout)
   // and make taps and menus feel frozen.
@@ -236,6 +425,14 @@ export function App() {
   const fileInput = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /* Transfer queue lives outside render state: jobs carry File payloads and
+     abort handles, and the processor must keep running (in the background)
+     while the user browses other folders/views. */
+  const transferJobs = useRef(new Map<string, TransferJob>());
+  const transferQueue = useRef<string[]>([]);
+  const transferRunning = useRef(false);
+  const transferOpenRef = useRef(false);
+  transferOpenRef.current = transferOpen;
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -288,7 +485,8 @@ export function App() {
     return ["我的文件", ...parts].join(" / ");
   };
 
-  const visible = useMemo(() => {
+  /** Everything in the current folder/view/search, before the 类型 filter. */
+  const baseVisible = useMemo(() => {
     let list: NodeT[];
     const q = search.trim().toLowerCase();
     if (q) {
@@ -312,14 +510,32 @@ export function App() {
         return !parent || !parent.trashed;
       });
     }
-    const dir = sortAsc ? 1 : -1;
-    return [...list].sort((a, b) => {
-      if (a.kind !== b.kind) return a.kind === "folder" ? -1 : 1;
-      if (sortKey === "name") return a.name.localeCompare(b.name, "zh-CN") * dir;
-      if (sortKey === "size") return (a.size - b.size) * dir;
-      return a.modifiedAt.localeCompare(b.modifiedAt) * dir;
-    });
+    return [...list].sort((a, b) => compareNodes(a, b, sortKey, sortAsc));
   }, [nodes, view, folderId, search, sortKey, sortAsc, byId]);
+
+  /** Real per-category counts for the 类型 menu, from the current scope. */
+  const typeCounts = useMemo(() => {
+    const counts: Record<TypeFilter, number> = {
+      all: baseVisible.length,
+      folder: 0,
+      image: 0,
+      audio: 0,
+      video: 0,
+      document: 0,
+      archive: 0,
+      other: 0,
+    };
+    for (const n of baseVisible) counts[typeCategory(n)] += 1;
+    return counts;
+  }, [baseVisible]);
+
+  const visible = useMemo(
+    () =>
+      typeFilter === "all"
+        ? baseVisible
+        : baseVisible.filter((n) => typeCategory(n) === typeFilter),
+    [baseVisible, typeFilter],
+  );
 
   /**
    * Images in the same folder as the previewed one, in the current sort
@@ -328,14 +544,9 @@ export function App() {
    */
   const previewSiblings = useMemo(() => {
     if (!preview || !isImageNode(preview)) return [];
-    const dir = sortAsc ? 1 : -1;
     return nodes
       .filter((n) => !n.trashed && n.parentId === preview.parentId && isImageNode(n))
-      .sort((a, b) => {
-        if (sortKey === "name") return a.name.localeCompare(b.name, "zh-CN") * dir;
-        if (sortKey === "size") return (a.size - b.size) * dir;
-        return a.modifiedAt.localeCompare(b.modifiedAt) * dir;
-      });
+      .sort((a, b) => compareNodes(a, b, sortKey, sortAsc));
   }, [preview, nodes, sortKey, sortAsc]);
   /** Freshest copy of the previewed node (renames etc. while it is open). */
   const previewNode = preview ? (byId.get(preview.id) ?? preview) : null;
@@ -369,16 +580,21 @@ export function App() {
   const goView = (v: View) => {
     setView(v);
     setSearch("");
+    setTypeFilter("all");
     clearSelection();
     if (v === "drive") setFolderId(null);
   };
   /** Top-bar back arrow: unwind one level at a time, like a file manager. */
-  const canGoBack = selectMode || search.trim() !== "" || view !== "drive" || folderId !== null;
+  const canGoBack =
+    selectMode || search.trim() !== "" || typeFilter !== "all" || view !== "drive" || folderId !== null;
   const goBack = () => {
     if (selectMode) {
       clearSelection();
     } else if (search.trim()) {
       setSearch("");
+    } else if (typeFilter !== "all") {
+      setTypeFilter("all");
+      clearSelection();
     } else if (view !== "drive") {
       goView("drive");
     } else if (folderId !== null) {
@@ -393,6 +609,7 @@ export function App() {
       setView("drive");
       setFolderId(node.id);
       setSearch("");
+      setTypeFilter("all");
       clearSelection();
     } else {
       setPreview(node);
@@ -419,55 +636,268 @@ export function App() {
     }
   };
 
-  /* upload */
-  const uploadFiles = async (files: File[], targetFolder: number | null) => {
-    for (const file of files) {
-      const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath;
-      const uploadId = Date.now() + Math.random();
-      setUploads((u) => [...u, { id: uploadId, name: file.name, status: "正在上传…" }]);
-      try {
-        if (file.size > MAX_UPLOAD) throw new Error(`超过 ${fmtSize(MAX_UPLOAD)} 上限`);
-        let parentId = targetFolder;
-        if (rel && rel.includes("/")) {
-          const parts = rel.split("/").slice(0, -1);
-          for (const part of parts) {
-            const fresh = await api.listNodes({});
-            const existing = fresh.nodes.find(
-              (n) => n.kind === "folder" && !n.trashed && n.parentId === parentId && n.name === part,
-            );
-            parentId = existing ? existing.id : (await api.createFolder({ name: part, parentId })).node.id;
-          }
-        }
-        const dataBase64 = await readAsBase64(file);
-        await api.uploadFile({ name: file.name, parentId, mimeType: file.type, dataBase64 });
-        setUploads((u) => u.map((x) => (x.id === uploadId ? { ...x, status: "上传完成" } : x)));
-      } catch (err) {
-        setUploads((u) =>
-          u.map((x) =>
-            x.id === uploadId ? { ...x, status: `失败：${err instanceof Error ? err.message : "未知错误"}` } : x,
-          ),
-        );
-      }
-      invalidate();
+  /* ---------------- background transfers ----------------
+   * Uploads and downloads run in a queue behind the page: enqueueing
+   * returns immediately, the user keeps browsing, and progress is checked
+   * from the 传输 button (after 多选). One transfer at a time keeps folder
+   * creation race-free and the progress numbers honest.
+   */
+  const updateTransfer = (id: string, patch: Partial<Transfer>) =>
+    setTransfers((ts) => ts.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+
+  const noteProgress = (job: TransferJob, loaded: number) => {
+    const now = Date.now();
+    if (job.lastAt > 0 && now > job.lastAt && loaded > job.lastLoaded) {
+      const instant = ((loaded - job.lastLoaded) / (now - job.lastAt)) * 1000;
+      job.speed = job.speed > 0 ? job.speed * 0.6 + instant * 0.4 : instant;
     }
-    showToast("上传处理完成");
+    job.lastLoaded = loaded;
+    job.lastAt = now;
+    updateTransfer(job.id, { loaded, speed: job.speed, detail: undefined });
   };
 
-  const download = async (node: NodeT) => {
+  const runUpload = async (job: TransferJob) => {
+    const file = job.file;
+    if (!file) throw new Error("文件已失效，请重新选择上传。");
+    if (file.size > MAX_UPLOAD) throw new Error(`超过 ${fmtSize(MAX_UPLOAD)} 上限`);
+    updateTransfer(job.id, { detail: "正在准备…" });
+    let parentId = job.targetFolder ?? null;
+    const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath;
+    if (rel && rel.includes("/")) {
+      for (const part of rel.split("/").slice(0, -1)) {
+        if (job.canceled) return;
+        const fresh = await api.listNodes({});
+        const existing = fresh.nodes.find(
+          (n) => n.kind === "folder" && !n.trashed && n.parentId === parentId && n.name === part,
+        );
+        parentId = existing ? existing.id : (await api.createFolder({ name: part, parentId })).node.id;
+      }
+    }
+    if (job.canceled) return;
+    const chunkCount = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK));
+    const { uploadId } = await api.beginUpload({
+      name: file.name,
+      parentId,
+      mimeType: file.type,
+      size: file.size,
+      chunkCount,
+    });
+    job.uploadId = uploadId;
     try {
-      const { url } = await api.getFileUrl({ id: node.id });
+      for (let i = 0; i < chunkCount; i++) {
+        if (job.canceled) break;
+        const slice = file.slice(i * UPLOAD_CHUNK, (i + 1) * UPLOAD_CHUNK);
+        const dataBase64 = await readAsBase64(slice);
+        if (job.canceled) break;
+        await api.uploadChunk({ uploadId, index: i, dataBase64 });
+        noteProgress(job, Math.min(file.size, (i + 1) * UPLOAD_CHUNK));
+      }
+      if (job.canceled) {
+        await api.abortUpload({ uploadId }).catch(() => undefined);
+        return;
+      }
+      updateTransfer(job.id, { detail: "正在保存到云盘…" });
+      await api.finishUpload({ uploadId });
+    } catch (err) {
+      await api.abortUpload({ uploadId }).catch(() => undefined);
+      throw err;
+    }
+    job.uploadId = undefined;
+    updateTransfer(job.id, { status: "done", loaded: file.size, speed: 0, detail: undefined });
+    invalidate();
+    if (!transferOpenRef.current) showToast(`上传完成：${file.name}`);
+  };
+
+  const runDownload = async (job: TransferJob) => {
+    if (!job.nodeId) throw new Error("文件已失效，请重新下载。");
+    updateTransfer(job.id, { detail: "正在准备…" });
+    const { url } = await api.getFileUrl({ id: job.nodeId });
+    if (job.canceled) return;
+    if (job.size > MAX_STREAM_DOWNLOAD) {
+      // Too large to buffer in the page: hand it to the browser directly.
       const a = document.createElement("a");
       a.href = url;
-      a.download = node.name;
+      a.download = job.name;
       a.target = "_blank";
       a.rel = "noreferrer";
       document.body.appendChild(a);
       a.click();
       a.remove();
+      updateTransfer(job.id, {
+        status: "done",
+        loaded: job.size,
+        speed: 0,
+        detail: "大文件已交给浏览器下载",
+      });
       invalidate();
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "下载失败");
+      return;
     }
+    const controller = new AbortController();
+    job.abort = controller;
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) throw new Error(`下载失败（${res.status}）`);
+    const total = Number(res.headers.get("content-length")) || job.size;
+    job.size = total;
+    updateTransfer(job.id, { size: total, detail: undefined });
+    let blob: Blob;
+    if (!res.body) {
+      blob = await res.blob();
+      noteProgress(job, total);
+    } else {
+      const reader = res.body.getReader();
+      const parts: BlobPart[] = [];
+      let loaded = 0;
+      let lastUi = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        parts.push(value);
+        loaded += value.byteLength;
+        const now = Date.now();
+        if (now - lastUi > 200 || loaded >= total) {
+          noteProgress(job, Math.min(loaded, total));
+          lastUi = now;
+        }
+      }
+      blob = new Blob(parts, {
+        type: res.headers.get("content-type") || job.mimeType || "application/octet-stream",
+      });
+    }
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objectUrl;
+    a.download = job.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
+    updateTransfer(job.id, { status: "done", loaded: total, speed: 0, detail: undefined });
+    invalidate();
+    if (!transferOpenRef.current) showToast(`下载完成：${job.name}`);
+  };
+
+  const processTransfers = async () => {
+    if (transferRunning.current) return;
+    transferRunning.current = true;
+    try {
+      for (;;) {
+        const id = transferQueue.current.shift();
+        if (!id) break;
+        const job = transferJobs.current.get(id);
+        if (!job || job.canceled) continue;
+        job.lastLoaded = 0;
+        job.lastAt = 0;
+        job.speed = 0;
+        updateTransfer(id, { status: "active", loaded: 0, speed: 0, error: undefined, detail: undefined });
+        try {
+          if (job.kind === "upload") await runUpload(job);
+          else await runDownload(job);
+          if (job.canceled) updateTransfer(id, { status: "canceled", speed: 0, detail: undefined });
+        } catch (err) {
+          if (job.canceled) {
+            updateTransfer(id, { status: "canceled", speed: 0, detail: undefined });
+          } else {
+            const message = err instanceof Error ? err.message : "未知错误";
+            updateTransfer(id, { status: "error", speed: 0, detail: undefined, error: message });
+            if (!transferOpenRef.current)
+              showToast(`${job.kind === "upload" ? "上传" : "下载"}失败：${job.name}（${message}）`);
+          }
+        }
+      }
+    } finally {
+      transferRunning.current = false;
+    }
+  };
+
+  const enqueueTransfers = (jobs: Omit<TransferJob, "id" | "canceled" | "lastLoaded" | "lastAt" | "speed">[]) => {
+    const created: Transfer[] = [];
+    for (const input of jobs) {
+      const id = crypto.randomUUID();
+      transferJobs.current.set(id, { ...input, id, canceled: false, lastLoaded: 0, lastAt: 0, speed: 0 });
+      transferQueue.current.push(id);
+      created.push({
+        id,
+        kind: input.kind,
+        name: input.name,
+        size: input.size,
+        loaded: 0,
+        status: "queued",
+        speed: 0,
+      });
+    }
+    setTransfers((ts) => [...ts, ...created]);
+    void processTransfers();
+  };
+
+  const uploadFiles = (files: File[], targetFolder: number | null) => {
+    if (files.length === 0) return;
+    enqueueTransfers(
+      files.map((file) => ({
+        kind: "upload" as const,
+        name: file.name,
+        size: file.size,
+        file,
+        targetFolder,
+      })),
+    );
+    showToast(`已加入后台上传（${files.length} 个文件），点「传输」查看进度`);
+  };
+
+  const downloadNodes = (list: NodeT[]) => {
+    const files = list.filter((n) => n.kind === "file");
+    if (files.length === 0) return;
+    enqueueTransfers(
+      files.map((node) => ({
+        kind: "download" as const,
+        name: node.name,
+        size: node.size,
+        nodeId: node.id,
+        mimeType: node.mimeType,
+      })),
+    );
+    showToast(`已加入后台下载（${files.length} 个文件），点「传输」查看进度`);
+  };
+  const download = (node: NodeT) => downloadNodes([node]);
+
+  const cancelTransfer = (id: string) => {
+    const job = transferJobs.current.get(id);
+    if (!job) return;
+    job.canceled = true;
+    job.abort?.abort();
+    transferQueue.current = transferQueue.current.filter((q) => q !== id);
+    updateTransfer(id, { status: "canceled", speed: 0, detail: undefined });
+  };
+
+  const cancelAllTransfers = () => {
+    for (const t of transfers) {
+      if (t.status === "queued" || t.status === "active") cancelTransfer(t.id);
+    }
+  };
+
+  const retryTransfer = (id: string) => {
+    const job = transferJobs.current.get(id);
+    if (!job) return;
+    job.canceled = false;
+    job.abort = undefined;
+    job.uploadId = undefined;
+    updateTransfer(id, { status: "queued", loaded: 0, speed: 0, error: undefined, detail: undefined });
+    transferQueue.current.push(id);
+    void processTransfers();
+  };
+
+  const removeTransfer = (id: string) => {
+    transferJobs.current.delete(id);
+    setTransfers((ts) => ts.filter((t) => t.id !== id));
+  };
+
+  const clearFinishedTransfers = () => {
+    setTransfers((ts) => {
+      for (const t of ts) {
+        if (t.status !== "queued" && t.status !== "active") transferJobs.current.delete(t.id);
+      }
+      return ts.filter((t) => t.status === "queued" || t.status === "active");
+    });
   };
 
   /* Fixed-position dropdowns detach from their button if the page scrolls
@@ -501,6 +931,7 @@ export function App() {
         setNewOpen(false);
         setSortOpen(false);
         setAuthOpen(false);
+        setTransferOpen(false);
         return;
       }
       const tag = (e.target as HTMLElement)?.tagName;
@@ -549,6 +980,36 @@ export function App() {
       <MenuItem icon="upload" label="上传文件" onClick={() => { setNewOpen(false); fileInput.current?.click(); }} />
       <MenuItem icon="folder" label="上传文件夹" onClick={() => { setNewOpen(false); folderInput.current?.click(); }} />
     </>
+  );
+
+  /* transfer summary for the 传输 button badge + panel header */
+  const pendingTransfers = transfers.filter((t) => t.status === "queued" || t.status === "active");
+  const finishedTransfers = transfers.length - pendingTransfers.length;
+  const pendingBytes = pendingTransfers.reduce((sum, t) => sum + t.size, 0);
+  const pendingLoaded = pendingTransfers.reduce((sum, t) => sum + Math.min(t.loaded, t.size), 0);
+  const pendingPercent =
+    pendingTransfers.length > 0 && pendingBytes > 0
+      ? Math.min(100, Math.floor((pendingLoaded / pendingBytes) * 100))
+      : null;
+  const transferFilters: { key: TransferFilter; label: string; count: number }[] = [
+    { key: "all", label: "全部", count: transfers.length },
+    { key: "upload", label: "上传", count: transfers.filter((t) => t.kind === "upload").length },
+    { key: "download", label: "下载", count: transfers.filter((t) => t.kind === "download").length },
+    { key: "done", label: "已完成", count: transfers.filter((t) => t.status === "done").length },
+    {
+      key: "failed",
+      label: "已失败",
+      count: transfers.filter((t) => t.status === "error" || t.status === "canceled").length,
+    },
+  ];
+  const filteredTransfers = transfers.filter((t) =>
+    transferFilter === "all"
+      ? true
+      : transferFilter === "upload" || transferFilter === "download"
+        ? t.kind === transferFilter
+        : transferFilter === "done"
+          ? t.status === "done"
+          : t.status === "error" || t.status === "canceled",
   );
 
   return (
@@ -691,9 +1152,12 @@ export function App() {
           </div>
         </header>
 
-        {/* content panel */}
+        {/* content panel — mobile bottom margin must clear the whole fixed
+            stack: shell/browser bar (~offset-12) + bottom nav (~66px) +
+            “新建” FAB (56px at offset-32), so the last list/grid row can
+            scroll fully above the FAB and stay tappable. */}
         <main
-          className="relative mx-2 mb-safe-offset-40 flex-1 rounded-3xl bg-[var(--surface)] px-3 py-3 md:mx-3 md:mb-safe-offset-4 md:rounded-2xl md:px-4 md:py-3"
+          className="relative mx-2 mb-safe-offset-52 flex-1 rounded-3xl bg-[var(--surface)] px-3 py-3 md:mx-3 md:mb-safe-offset-4 md:rounded-2xl md:px-4 md:py-3"
           onDragOver={(e) => {
             e.preventDefault();
             if (e.dataTransfer.types.includes("Files")) setDragOver(true);
@@ -729,7 +1193,7 @@ export function App() {
                 <button
                   type="button"
                   aria-label="我的文件"
-                  onClick={() => { setFolderId(null); clearSelection(); }}
+                  onClick={() => { setFolderId(null); setTypeFilter("all"); clearSelection(); }}
                   className={`rounded-full px-2 py-1 text-xl hover:bg-[var(--surface-hover)] md:text-xl ${breadcrumbs.length === 0 ? "font-normal" : "text-[var(--dim)]"}`}
                 >
                   我的文件
@@ -740,7 +1204,7 @@ export function App() {
                     <button
                       type="button"
                       aria-label={crumb.name}
-                      onClick={() => { setFolderId(crumb.id); clearSelection(); }}
+                      onClick={() => { setFolderId(crumb.id); setTypeFilter("all"); clearSelection(); }}
                       className={`max-w-[40vw] truncate rounded-full px-2 py-1 text-xl hover:bg-[var(--surface-hover)] md:text-xl ${i === breadcrumbs.length - 1 ? "" : "text-[var(--dim)]"}`}
                     >
                       {crumb.name}
@@ -752,9 +1216,92 @@ export function App() {
               <p className="px-2 py-1 text-xl md:text-xl">{title}</p>
             )}
 
-            <div className="ml-auto flex items-center gap-1">
+            {/* Toolbar takes its own full-width row on phones so the
+                类型/授权/多选/传输 labels stay horizontal and never squeeze;
+                on desktop it sits on the title row, right-aligned. */}
+            <div className="flex w-full flex-wrap items-center gap-0.5 md:ml-auto md:w-auto md:flex-nowrap md:gap-1">
+              <div className="relative shrink-0">
+                <button
+                  type="button"
+                  aria-label={`类型筛选，当前：${TYPE_OPTIONS.find((o) => o.key === typeFilter)?.label ?? "全部"}`}
+                  aria-expanded={typeOpen}
+                  onClick={(e) => {
+                    if (typeOpen) setTypeOpen(false);
+                    else {
+                      setAuthOpen(false);
+                      setSortOpen(false);
+                      setMenuAnchor(placementOf(e, "left", "below"));
+                      setTypeOpen(true);
+                    }
+                  }}
+                  className={`flex h-9 shrink-0 items-center gap-0.5 whitespace-nowrap rounded-full px-2.5 text-[13px] min-[400px]:text-sm ${
+                    typeOpen || typeFilter !== "all"
+                      ? "bg-[var(--selected)] font-medium text-[var(--accent)]"
+                      : "bg-[var(--sidebar)] hover:bg-[var(--surface-hover)]"
+                  }`}
+                >
+                  <span className="whitespace-nowrap">
+                    {typeFilter === "all"
+                      ? "类型"
+                      : (TYPE_OPTIONS.find((o) => o.key === typeFilter)?.label ?? "类型")}
+                  </span>
+                  <Icon name="dropdown" size={16} className="shrink-0" />
+                </button>
+                {typeOpen && (
+                  <>
+                    <div className="fixed inset-0 z-30" onClick={() => setTypeOpen(false)} />
+                    <div
+                      data-popup-menu
+                      role="menu"
+                      aria-label="按类型查看"
+                      style={menuStyle(menuAnchor, 248, 356)}
+                      className="fixed z-40 overflow-y-auto rounded-2xl bg-[var(--surface)] p-1.5 shadow-[0_4px_20px_rgba(0,0,0,0.3)]"
+                    >
+                      <p className="px-2.5 pb-0.5 pt-1.5 text-[13px] text-[var(--dim)]">按类型查看</p>
+                      {TYPE_OPTIONS.map((opt) => {
+                        const active = typeFilter === opt.key;
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            aria-label={`按类型查看：${opt.label}，${typeCounts[opt.key]} 项`}
+                            aria-pressed={active}
+                            onClick={() => {
+                              setTypeFilter(opt.key);
+                              setTypeOpen(false);
+                              clearSelection();
+                            }}
+                            className={`flex min-h-10 w-full items-center gap-2.5 rounded-xl px-2.5 py-1 text-left ${
+                              active ? "bg-[var(--selected-soft)]" : "hover:bg-[var(--surface-hover)]"
+                            }`}
+                          >
+                            <Icon
+                              name={opt.icon}
+                              size={20}
+                              className={`shrink-0 ${active ? "text-[var(--accent)]" : "text-[var(--dim)]"}`}
+                            />
+                            <span
+                              className={`min-w-0 flex-1 whitespace-nowrap text-[15px] ${
+                                active ? "font-medium text-[var(--accent)]" : ""
+                              }`}
+                            >
+                              {opt.label}
+                            </span>
+                            <span className="shrink-0 text-sm tabular-nums text-[var(--dim)]">
+                              {typeCounts[opt.key]}
+                            </span>
+                            <span className="flex w-5 shrink-0 justify-center">
+                              {active && <Icon name="check" size={18} className="text-[var(--accent)]" />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
               {isOwner && globalCollabAccess && (
-                <div className="relative">
+                <div className="relative shrink-0">
                   <button
                     type="button"
                     aria-label={`授权，当前全局协作者权限：${collabLabel(globalCollabAccess)}`}
@@ -762,19 +1309,21 @@ export function App() {
                     onClick={(e) => {
                       if (authOpen) setAuthOpen(false);
                       else {
+                        setTypeOpen(false);
+                        setSortOpen(false);
                         setMenuAnchor(placementOf(e, "left", "below"));
                         setAuthOpen(true);
                       }
                     }}
-                    className={`flex h-10 items-center gap-0.5 rounded-full px-3 text-sm ${
+                    className={`flex h-9 shrink-0 items-center gap-0.5 whitespace-nowrap rounded-full px-2.5 text-[13px] min-[400px]:text-sm ${
                       authOpen
                         ? "bg-[var(--selected)] font-medium text-[var(--accent)]"
                         : "bg-[var(--sidebar)] hover:bg-[var(--surface-hover)]"
                     }`}
                   >
-                    <Icon name="shield" size={18} />
-                    <span>授权</span>
-                    <Icon name="dropdown" size={18} />
+                    <Icon name="shield" size={17} className="hidden shrink-0 min-[400px]:inline-block" />
+                    <span className="whitespace-nowrap">授权</span>
+                    <Icon name="dropdown" size={16} className="hidden shrink-0 min-[420px]:inline-block" />
                   </button>
                   {authOpen && (
                     <>
@@ -783,10 +1332,10 @@ export function App() {
                         data-popup-menu
                         role="menu"
                         aria-label="协作者权限（全局）"
-                        style={menuStyle(menuAnchor, 288, 256)}
-                        className="fixed z-40 overflow-y-auto rounded-2xl bg-[var(--surface)] p-2 shadow-[0_4px_20px_rgba(0,0,0,0.3)]"
+                        style={menuStyle(menuAnchor, 272, 232)}
+                        className="fixed z-40 overflow-y-auto rounded-2xl bg-[var(--surface)] p-1.5 shadow-[0_4px_20px_rgba(0,0,0,0.3)]"
                       >
-                        <p className="px-3 pb-1 pt-2 text-sm text-[var(--dim)]">协作者权限（全局）</p>
+                        <p className="px-2.5 pb-0.5 pt-1.5 text-[13px] text-[var(--dim)]">协作者权限（全局）</p>
                         {COLLAB_OPTIONS.map((opt) => (
                           <button
                             key={opt.value}
@@ -800,10 +1349,10 @@ export function App() {
                                 `全局协作者权限已设为${opt.label}`,
                               );
                             }}
-                            className="flex min-h-11 w-full items-center gap-2 rounded-xl px-3 py-2 text-left hover:bg-[var(--surface-hover)]"
+                            className="flex min-h-10 w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left hover:bg-[var(--surface-hover)]"
                           >
                             <span className="min-w-0 flex-1">
-                              <span className={`block break-words text-base ${globalCollabAccess === opt.value ? "font-medium text-[var(--accent)]" : ""}`}>
+                              <span className={`block break-words text-[15px] ${globalCollabAccess === opt.value ? "font-medium text-[var(--accent)]" : ""}`}>
                                 {opt.label}
                               </span>
                               <span className="block break-words text-sm text-[var(--dim)]">{opt.desc}</span>
@@ -818,49 +1367,88 @@ export function App() {
                   )}
                 </div>
               )}
-              {visible.length > 0 && (
+              {baseVisible.length > 0 && (
                 <button
                   type="button"
                   aria-label={selectMode ? "退出多选" : "多选"}
                   aria-pressed={selectMode}
                   onClick={() => (selectMode ? clearSelection() : setSelectMode(true))}
-                  className={`flex h-10 items-center gap-1.5 rounded-full px-3 text-sm ${
+                  className={`flex h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-[13px] min-[400px]:text-sm ${
                     selectMode
                       ? "bg-[var(--selected)] font-medium"
                       : "text-[var(--dim)] hover:bg-[var(--surface-hover)]"
                   }`}
                 >
-                  <Icon name="selectAll" size={20} />
-                  <span>多选</span>
+                  <Icon name="selectAll" size={17} className="hidden shrink-0 min-[400px]:inline-block" />
+                  <span className="whitespace-nowrap">多选</span>
                 </button>
               )}
-              {isOwner && view === "trash" && !search.trim() && visible.length > 0 && (
+              <button
+                type="button"
+                aria-label={
+                  pendingTransfers.length > 0
+                    ? `传输，${pendingTransfers.length} 个进行中${pendingPercent !== null ? `，已完成 ${pendingPercent}%` : ""}，查看进度`
+                    : "传输，查看进度"
+                }
+                aria-expanded={transferOpen}
+                onClick={() => {
+                  if (!transferOpen) setToast(null);
+                  setTransferOpen((v) => !v);
+                }}
+                className={`relative flex h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2.5 text-[13px] min-[400px]:text-sm ${
+                  transferOpen
+                    ? "bg-[var(--selected)] font-medium"
+                    : pendingTransfers.length > 0
+                      ? "font-medium text-[var(--accent)] hover:bg-[var(--surface-hover)]"
+                      : "text-[var(--dim)] hover:bg-[var(--surface-hover)]"
+                }`}
+              >
+                <Icon
+                  name="transfer"
+                  size={17}
+                  className={`hidden shrink-0 min-[400px]:inline-block ${pendingTransfers.length > 0 ? "motion-safe:animate-spin [animation-duration:1.6s]" : ""}`}
+                />
+                <span className="whitespace-nowrap">传输</span>
+                {pendingTransfers.length > 0 && (
+                  <span className="absolute -top-2 right-0 z-10 min-w-9 rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-center text-xs font-medium tabular-nums text-[var(--on-accent)] ring-2 ring-[var(--surface)]">
+                    {pendingPercent !== null ? `${pendingPercent}%` : pendingTransfers.length}
+                  </span>
+                )}
+              </button>
+              {isOwner && view === "trash" && !search.trim() && baseVisible.length > 0 && (
                 <button
                   type="button"
                   aria-label="清空回收站"
                   onClick={() => setDialog({ type: "emptyTrash" })}
-                  className="mr-1 h-10 rounded-full px-4 text-sm font-medium text-[var(--accent)] hover:bg-[var(--selected-soft)]"
+                  className="mr-0.5 h-9 shrink-0 whitespace-nowrap rounded-full px-2.5 text-[13px] font-medium text-[var(--accent)] hover:bg-[var(--selected-soft)] min-[400px]:text-sm"
                 >
                   清空回收站
                 </button>
               )}
-              <div className="relative">
+              <div className="relative ml-auto shrink-0">
                 <button
                   type="button"
-                  aria-label="排序方式"
+                  aria-label={`排序，当前按${SORT_OPTIONS.find((o) => o.key === sortKey)?.label ?? "名称"}${sortAsc ? "升序" : "降序"}`}
                   aria-expanded={sortOpen}
                   onClick={(e) => {
                     if (sortOpen) setSortOpen(false);
                     else {
+                      setTypeOpen(false);
+                      setAuthOpen(false);
                       setMenuAnchor(placementOf(e, "right", "below"));
                       setSortOpen(true);
                     }
                   }}
-                  className="flex h-10 items-center gap-1 rounded-full px-3 text-sm text-[var(--dim)] hover:bg-[var(--surface-hover)]"
+                  className={`flex h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 text-[13px] min-[400px]:text-sm md:px-2.5 ${
+                    sortOpen
+                      ? "bg-[var(--selected)] font-medium text-[var(--accent)]"
+                      : "text-[var(--dim)] hover:bg-[var(--surface-hover)]"
+                  }`}
                 >
-                  <Icon name="sort" size={20} />
-                  <span className="hidden sm:inline">
-                    {sortKey === "name" ? "名称" : sortKey === "modified" ? "修改时间" : "大小"}
+                  <Icon name="sort" size={18} className="shrink-0" />
+                  <span className="hidden whitespace-nowrap sm:inline">
+                    {SORT_OPTIONS.find((o) => o.key === sortKey)?.label ?? "名称"}
+                    {sortAsc ? "↑" : "↓"}
                   </span>
                 </button>
                 {sortOpen && (
@@ -870,59 +1458,90 @@ export function App() {
                       data-popup-menu
                       role="menu"
                       aria-label="排序菜单"
-                      style={menuStyle(menuAnchor, 224, 196)}
-                      className="fixed z-40 overflow-y-auto rounded-lg bg-[var(--surface)] py-2 shadow-[0_4px_16px_rgba(0,0,0,0.3)]"
+                      style={menuStyle(menuAnchor, 196, 308)}
+                      className="fixed z-40 overflow-y-auto rounded-2xl bg-[var(--surface)] p-1.5 shadow-[0_4px_20px_rgba(0,0,0,0.3)]"
                     >
+                      <p className="px-2.5 pb-0.5 pt-1.5 text-[13px] text-[var(--dim)]">排序方式</p>
+                      {SORT_OPTIONS.map((opt) => {
+                        const active = sortKey === opt.key;
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            aria-label={`按${opt.label}排序`}
+                            aria-pressed={active}
+                            onClick={() => setSortKey(opt.key)}
+                            className={`flex min-h-9 w-full items-center gap-2 rounded-xl px-2.5 py-1 text-left ${
+                              active ? "bg-[var(--selected-soft)]" : "hover:bg-[var(--surface-hover)]"
+                            }`}
+                          >
+                            <span
+                              className={`min-w-0 flex-1 whitespace-nowrap text-[15px] ${
+                                active ? "font-medium text-[var(--accent)]" : ""
+                              }`}
+                            >
+                              {opt.label}
+                            </span>
+                            <span className="flex w-5 shrink-0 justify-center">
+                              {active && <Icon name="check" size={18} className="text-[var(--accent)]" />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                      <div className="mx-1 my-1 border-t border-[var(--border)]" />
+                      <p className="px-2.5 pb-0.5 pt-0.5 text-[13px] text-[var(--dim)]">方向</p>
                       {(
                         [
-                          ["name", "按名称排序"],
-                          ["modified", "按修改时间排序"],
-                          ["size", "按大小排序"],
-                        ] as [SortKey, string][]
-                      ).map(([key, label]) => (
-                        <button
-                          key={key}
-                          type="button"
-                          aria-label={label}
-                          onClick={() => { setSortKey(key); setSortOpen(false); }}
-                          className="flex min-h-10 w-full items-center gap-3 px-4 py-1.5 text-left text-sm hover:bg-[var(--surface-hover)]"
-                        >
-                          <span className="w-5 shrink-0">{sortKey === key && <Icon name="check" size={18} />}</span>
-                          <span className="min-w-0 flex-1 break-words">{label}</span>
-                        </button>
-                      ))}
-                      <div className="my-0.5 border-t border-[var(--border)]" />
-                      <button
-                        type="button"
-                        aria-label={sortAsc ? "切换为降序" : "切换为升序"}
-                        onClick={() => { setSortAsc((v) => !v); setSortOpen(false); }}
-                        className="flex min-h-10 w-full items-center gap-3 px-4 py-1.5 text-left text-sm hover:bg-[var(--surface-hover)]"
-                      >
-                        <span className="w-5 shrink-0" />
-                        <span className="min-w-0 flex-1 break-words">
-                          {sortAsc ? "升序（点击切换为降序）" : "降序（点击切换为升序）"}
-                        </span>
-                      </button>
+                          [true, "升序", "↑"],
+                          [false, "降序", "↓"],
+                        ] as [boolean, string, string][]
+                      ).map(([asc, label, arrow]) => {
+                        const active = sortAsc === asc;
+                        return (
+                          <button
+                            key={label}
+                            type="button"
+                            aria-label={label}
+                            aria-pressed={active}
+                            onClick={() => setSortAsc(asc)}
+                            className={`flex min-h-9 w-full items-center gap-2 rounded-xl px-2.5 py-1 text-left ${
+                              active ? "bg-[var(--selected-soft)]" : "hover:bg-[var(--surface-hover)]"
+                            }`}
+                          >
+                            <span
+                              className={`min-w-0 flex-1 whitespace-nowrap text-[15px] ${
+                                active ? "font-medium text-[var(--accent)]" : ""
+                              }`}
+                            >
+                              {label}
+                              <span className="ml-1 text-[var(--dim)]">{arrow}</span>
+                            </span>
+                            <span className="flex w-5 shrink-0 justify-center">
+                              {active && <Icon name="check" size={18} className="text-[var(--accent)]" />}
+                            </span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </>
                 )}
               </div>
-              <div className="flex overflow-hidden rounded-full border border-[var(--border)]" role="group" aria-label="视图切换">
+              <div className="flex shrink-0 overflow-hidden rounded-full border border-[var(--border)]" role="group" aria-label="视图切换">
                 <button
                   type="button"
                   aria-label="列表视图"
                   onClick={() => setLayout("list")}
-                  className={`flex h-10 w-12 items-center justify-center ${layout === "list" ? "bg-[var(--selected)]" : "hover:bg-[var(--surface-hover)]"}`}
+                  className={`flex h-9 w-8 items-center justify-center md:w-11 ${layout === "list" ? "bg-[var(--selected)]" : "hover:bg-[var(--surface-hover)]"}`}
                 >
-                  <Icon name="list" size={20} />
+                  <Icon name="list" size={18} />
                 </button>
                 <button
                   type="button"
                   aria-label="网格视图"
                   onClick={() => setLayout("grid")}
-                  className={`flex h-10 w-12 items-center justify-center border-l border-[var(--border)] ${layout === "grid" ? "bg-[var(--selected)]" : "hover:bg-[var(--surface-hover)]"}`}
+                  className={`flex h-9 w-8 items-center justify-center border-l border-[var(--border)] md:w-11 ${layout === "grid" ? "bg-[var(--selected)]" : "hover:bg-[var(--surface-hover)]"}`}
                 >
-                  <Icon name="grid" size={20} />
+                  <Icon name="grid" size={18} />
                 </button>
               </div>
             </div>
@@ -981,7 +1600,7 @@ export function App() {
                   {selectedNodes.every(canModify) && (
                     <BarButton icon="star" label="加星标" onClick={() => run(async () => { for (const n of selectedNodes) await api.setStarred({ id: n.id, starred: true }); }, "已加星标")} />
                   )}
-                  <BarButton icon="download" label="下载" onClick={() => { for (const n of selectedNodes.filter((x) => x.kind === "file")) void download(n); }} />
+                  <BarButton icon="download" label="下载" onClick={() => { downloadNodes(selectedNodes); clearSelection(); }} />
                   {selectedNodes.every(canModify) && (
                     <BarButton
                       icon="trash"
@@ -1014,6 +1633,30 @@ export function App() {
                 className="mt-4 h-10 rounded-full bg-[var(--accent)] px-6 text-sm font-medium text-[var(--on-accent)]"
               >
                 重新加载
+              </button>
+            </div>
+          ) : visible.length === 0 && typeFilter !== "all" && baseVisible.length > 0 ? (
+            <div className="flex flex-col items-center px-4 py-16 text-center">
+              <div className="flex h-20 w-20 items-center justify-center rounded-full bg-[var(--sidebar)]">
+                <Icon
+                  name={TYPE_OPTIONS.find((o) => o.key === typeFilter)?.icon ?? "doc"}
+                  size={38}
+                  className="text-[var(--dim)]"
+                />
+              </div>
+              <h2 className="mt-4 text-lg">
+                {typeFilter === "other"
+                  ? "这里没有其他类型的文件"
+                  : `这里没有${TYPE_OPTIONS.find((o) => o.key === typeFilter)?.label ?? ""}`}
+              </h2>
+              <p className="mt-1 text-sm text-[var(--dim)]">当前类型筛选下暂无项目。</p>
+              <button
+                type="button"
+                aria-label="清除类型筛选，查看全部"
+                onClick={() => setTypeFilter("all")}
+                className="mt-5 flex h-9 items-center rounded-full bg-[var(--accent)] px-5 text-sm font-medium text-[var(--on-accent)]"
+              >
+                查看全部
               </button>
             </div>
           ) : visible.length === 0 ? (
@@ -1104,7 +1747,7 @@ export function App() {
 
       {/* ------- mobile bottom nav + FAB ------- */}
       {canCreateHere && (
-      <div className="fixed bottom-safe-offset-20 right-4 z-40 md:hidden">
+      <div className="fixed bottom-safe-offset-32 right-4 z-40 md:hidden">
         <div className="relative">
           <button
             type="button"
@@ -1117,9 +1760,9 @@ export function App() {
                 setNewOpen(true);
               }
             }}
-            className="flex h-14 items-center gap-2 rounded-2xl bg-[var(--surface)] px-5 text-sm font-medium shadow-[0_2px_8px_rgba(0,0,0,0.35)]"
+            className="flex h-14 w-14 items-center justify-center rounded-full bg-[#1a73e8] text-white shadow-[0_4px_14px_rgba(26,115,232,0.45)] active:bg-[#1765cc]"
           >
-            <Icon name="plus" size={24} /> 新建
+            <Icon name="plus" size={30} />
           </button>
           {newOpen && (
             <>
@@ -1138,9 +1781,12 @@ export function App() {
         </div>
       </div>
       )}
+      {/* pb-safe-offset-12 lifts the nav items just above the Muse/browser
+          bottom bar that overlays the page bottom on phones, flush with
+          it; the nav background extends down behind that bar. */}
       <nav
         aria-label="云盘导航"
-        className="fixed inset-x-0 bottom-0 z-40 flex bg-[var(--sidebar)] pb-safe md:hidden"
+        className="fixed inset-x-0 bottom-0 z-40 flex bg-[var(--sidebar)] pb-safe-offset-12 md:hidden"
       >
         {navItems.map((item) => {
           const active = view === item.view && !search.trim();
@@ -1425,41 +2071,261 @@ export function App() {
         />
       )}
 
-      {/* ------- upload panel ------- */}
-      {uploads.length > 0 && (
-        <div className="fixed bottom-safe-offset-40 right-3 z-50 w-80 max-w-[calc(100vw-24px)] overflow-hidden rounded-xl bg-[#202124] text-white shadow-[0_4px_20px_rgba(0,0,0,0.4)] md:bottom-6 md:right-6">
-          <div className="flex items-center justify-between px-4 py-3">
-            <span className="text-sm">
-              {uploads.some((u) => u.status === "正在上传…") ? "正在上传…" : "上传完成"}
-            </span>
-            <button
-              type="button"
-              aria-label="关闭上传面板"
-              onClick={() => setUploads([])}
-              className="flex h-8 w-8 items-center justify-center rounded-full hover:bg-white/10"
-            >
-              <Icon name="close" size={18} />
-            </button>
-          </div>
-          <ul className="max-h-56 overflow-y-auto bg-[var(--surface)] text-[var(--text)]">
-            {uploads.map((u) => (
-              <li key={u.id} className="flex items-center gap-3 px-4 py-2.5 text-sm">
-                <span className={u.status === "上传完成" ? "text-[#188038]" : u.status.startsWith("失败") ? "text-[var(--danger)]" : "text-[var(--dim)]"}>
-                  <Icon name={u.status === "上传完成" ? "check" : u.status.startsWith("失败") ? "close" : "upload"} size={18} />
+      {/* ------- transfer panel (background queue progress) ------- */}
+      {transferOpen && (
+        <>
+          <div className="fixed inset-0 z-50 bg-black/40" onClick={() => setTransferOpen(false)} />
+          <div
+            role="dialog"
+            aria-label="传输进度"
+            className="fixed inset-x-0 bottom-0 z-50 max-h-[85dvh] overflow-y-auto rounded-t-3xl bg-[var(--bg)] pb-safe-offset-20 shadow-[0_-4px_24px_rgba(0,0,0,0.3)] md:inset-x-auto md:bottom-6 md:right-6 md:max-h-[calc(100dvh-48px)] md:w-[28rem] md:rounded-3xl md:pb-2 md:shadow-[0_4px_24px_rgba(0,0,0,0.35)]"
+          >
+            {/* header: title + subtitle, 全部取消 on the right */}
+            <div className="flex items-center gap-2 px-4 pt-4">
+              <p className="min-w-0 flex-1 whitespace-nowrap text-xl font-semibold">
+                传输
+                <span className="ml-2 text-[13px] font-normal text-[var(--dim)] min-[400px]:text-sm">
+                  全部上传与下载进程
                 </span>
-                <span className="min-w-0 flex-1 truncate">{u.name}</span>
-                <span className="shrink-0 text-xs text-[var(--dim)]">{u.status}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
+              </p>
+              <button
+                type="button"
+                aria-label="全部取消"
+                disabled={pendingTransfers.length === 0}
+                onClick={cancelAllTransfers}
+                className="flex h-10 shrink-0 items-center whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 text-sm hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                全部取消
+              </button>
+              <button
+                type="button"
+                aria-label="关闭传输面板"
+                onClick={() => setTransferOpen(false)}
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[var(--dim)] hover:bg-[var(--surface-hover)]"
+              >
+                <Icon name="close" size={20} />
+              </button>
+            </div>
+            <div className="px-4 pt-3">
+              <button
+                type="button"
+                aria-label="清除已完成/失败记录"
+                disabled={finishedTransfers === 0}
+                onClick={clearFinishedTransfers}
+                className="flex h-10 items-center whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 text-sm hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                清除已完成/失败记录
+              </button>
+            </div>
+            {/* filter capsules with counts; selected is the dark pill */}
+            <div className="flex flex-wrap items-center justify-center gap-2 px-4 pt-3" role="group" aria-label="传输筛选">
+              {transferFilters.map((f) => {
+                const selected = transferFilter === f.key;
+                return (
+                  <button
+                    key={f.key}
+                    type="button"
+                    aria-label={`筛选：${f.label}，${f.count} 个`}
+                    aria-pressed={selected}
+                    onClick={() => setTransferFilter(f.key)}
+                    className={`flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-full border px-3.5 text-sm ${
+                      selected
+                        ? "border-transparent bg-[var(--text)] font-medium text-[var(--bg)]"
+                        : "border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-hover)]"
+                    }`}
+                  >
+                    <span className="whitespace-nowrap">{f.label}</span>
+                    <span
+                      className={`min-w-6 rounded-full px-1 py-0.5 text-center text-xs tabular-nums ${
+                        selected ? "bg-[var(--bg)]/25" : "bg-[var(--sidebar)] text-[var(--dim)]"
+                      }`}
+                    >
+                      {f.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            {pendingTransfers.length > 0 && pendingPercent !== null && (
+              <div className="px-4 pt-3">
+                <p className="pb-1.5 text-xs tabular-nums text-[var(--dim)]">
+                  {pendingTransfers.length} 个进行中 · {pendingPercent}%
+                </p>
+                <div
+                  role="progressbar"
+                  aria-label="全部传输总进度"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={pendingPercent}
+                  className="h-1.5 overflow-hidden rounded-full bg-[var(--sidebar)]"
+                >
+                  <div
+                    className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-300"
+                    style={{ width: `${pendingPercent}%` }}
+                  />
+                </div>
+              </div>
+            )}
+            {/* task card: empty state or the filtered list */}
+            <div className="mx-4 mb-2 mt-3 overflow-hidden rounded-3xl border border-[var(--border)] bg-[var(--surface)]">
+            {filteredTransfers.length === 0 ? (
+              <div className="px-6 py-12 text-center">
+                <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-[1.4rem] bg-gradient-to-br from-[#2f7bff] to-[#7b3ff2] text-white shadow-[0_8px_20px_rgba(63,90,246,0.35)]">
+                  <svg
+                    width="40"
+                    height="40"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M7 17V5" />
+                    <path d="M3.5 8.5L7 5l3.5 3.5" />
+                    <path d="M17 7v12" />
+                    <path d="M13.5 15.5L17 19l3.5-3.5" />
+                  </svg>
+                </div>
+                <p className="mt-5 text-lg font-medium">
+                  {transfers.length === 0 ? "暂无传输任务" : "该分类下暂无传输任务"}
+                </p>
+                <p className="mt-1.5 text-sm text-[var(--dim)]">
+                  {transfers.length === 0
+                    ? "上传或下载时这里会列出全部进程"
+                    : "切换上方筛选查看其他进程"}
+                </p>
+              </div>
+            ) : (
+              <ul className="divide-y divide-[var(--border)]">
+                {filteredTransfers.map((t) => {
+                  const percent =
+                    t.status === "done"
+                      ? 100
+                      : t.size > 0
+                        ? Math.min(100, Math.floor((t.loaded / t.size) * 100))
+                        : 0;
+                  const statusText =
+                    t.status === "queued"
+                      ? "等待中"
+                      : t.status === "active"
+                        ? (t.detail ?? (t.kind === "upload" ? "上传中" : "下载中"))
+                        : t.status === "done"
+                          ? (t.detail ?? "已完成")
+                          : t.status === "error"
+                            ? `失败：${t.error ?? "未知错误"}`
+                            : "已取消";
+                  const eta =
+                    t.status === "active" && t.speed > 0 && t.size > t.loaded
+                      ? fmtEta((t.size - t.loaded) / t.speed)
+                      : "";
+                  return (
+                    <li key={t.id} className="flex items-start gap-3 px-4 py-2.5">
+                      <span
+                        className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${
+                          t.status === "done"
+                            ? "bg-[#e6f4ea] text-[#188038]"
+                            : t.status === "error"
+                              ? "bg-[#fce8e6] text-[var(--danger)]"
+                              : "bg-[var(--selected-soft)] text-[var(--accent)]"
+                        }`}
+                      >
+                        <Icon
+                          name={
+                            t.status === "done"
+                              ? "check"
+                              : t.status === "error" || t.status === "canceled"
+                                ? "close"
+                                : t.kind === "upload"
+                                  ? "upload"
+                                  : "download"
+                          }
+                          size={18}
+                        />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-medium">{t.name}</p>
+                        <p className="mt-0.5 break-words text-xs text-[var(--dim)]">
+                          {t.kind === "upload" ? "上传" : "下载"} · {statusText}
+                          {t.status !== "queued" && (
+                            <>
+                              {" · "}
+                              {fmtSize(Math.min(t.loaded, t.size))} / {fmtSize(t.size)} · {percent}%
+                            </>
+                          )}
+                          {t.status === "active" && t.speed > 0 && <> · {fmtSpeed(t.speed)}</>}
+                          {eta && <> · {eta}</>}
+                        </p>
+                        <div
+                          role="progressbar"
+                          aria-label={`${t.name} 传输进度`}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={percent}
+                          className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-[var(--sidebar)]"
+                        >
+                          <div
+                            className={`h-full rounded-full transition-[width] duration-300 ${
+                              t.status === "done"
+                                ? "bg-[#188038]"
+                                : t.status === "error"
+                                  ? "bg-[var(--danger)]"
+                                  : t.status === "canceled"
+                                    ? "bg-[var(--dim)]"
+                                    : "bg-[var(--accent)]"
+                            }`}
+                            style={{ width: `${percent}%` }}
+                          />
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center">
+                        {(t.status === "queued" || t.status === "active") && (
+                          <button
+                            type="button"
+                            aria-label={`取消传输 ${t.name}`}
+                            onClick={() => cancelTransfer(t.id)}
+                            className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--dim)] hover:bg-[var(--surface-hover)]"
+                          >
+                            <Icon name="close" size={20} />
+                          </button>
+                        )}
+                        {(t.status === "error" || t.status === "canceled") && (
+                          <button
+                            type="button"
+                            aria-label={`重试传输 ${t.name}`}
+                            onClick={() => retryTransfer(t.id)}
+                            className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--accent)] hover:bg-[var(--surface-hover)]"
+                          >
+                            <Icon name="restore" size={20} />
+                          </button>
+                        )}
+                        {t.status !== "queued" && t.status !== "active" && (
+                          <button
+                            type="button"
+                            aria-label={`移除传输记录 ${t.name}`}
+                            onClick={() => removeTransfer(t.id)}
+                            className="flex h-10 w-10 items-center justify-center rounded-full text-[var(--dim)] hover:bg-[var(--surface-hover)]"
+                          >
+                            <Icon name="close" size={20} />
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            </div>
+          </div>
+        </>
       )}
 
       {/* ------- toast ------- */}
       {toast && (
         <div
           role="status"
-          className="fixed bottom-safe-offset-20 left-3 z-[60] max-w-[calc(100vw-24px)] rounded-lg bg-[#202124] px-4 py-3 text-sm text-white shadow-lg md:bottom-6 md:left-6"
+          className="fixed bottom-safe-offset-40 left-3 z-[60] max-w-[calc(100vw-24px)] rounded-lg bg-[#202124] px-4 py-3 text-sm text-white shadow-lg md:bottom-6 md:left-6"
         >
           {toast}
         </div>
@@ -1909,7 +2775,7 @@ function Modal({ title, onClose, wide, children }: { title: string; onClose: () 
       <div
         role="dialog"
         aria-label={title}
-        className={`max-h-[92dvh] w-full overflow-y-auto rounded-t-3xl bg-[var(--surface)] p-6 pb-safe shadow-xl sm:rounded-3xl ${wide ? "max-w-lg" : "max-w-md"}`}
+        className={`max-h-[92dvh] w-full overflow-y-auto rounded-t-3xl bg-[var(--surface)] px-6 pb-safe-offset-20 pt-6 shadow-xl sm:rounded-3xl sm:pb-6 ${wide ? "max-w-lg" : "max-w-md"}`}
         onClick={(e) => e.stopPropagation()}
       >
         <h2 className="text-xl">{title}</h2>
@@ -2635,6 +3501,125 @@ function DetailsDialog({
   );
 }
 
+/* ---------------- audio player ---------------- */
+function fmtPlaybackTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+  const total = Math.floor(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = h > 0 ? String(m).padStart(2, "0") : String(m);
+  return `${h > 0 ? `${h}:` : ""}${mm}:${String(s).padStart(2, "0")}`;
+}
+
+/**
+ * Music preview box: play/pause + draggable progress bar, with the file's
+ * real info (bitrate, format, size, duration) on the very bottom line.
+ * Bitrate is the average estimated from file size × 8 ÷ duration.
+ */
+function AudioPlayer({ node, url }: { node: NodeT; url: string }) {
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [current, setCurrent] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const ext = (node.name.split(".").pop() ?? "").toUpperCase();
+  const format = ext && ext !== node.name.toUpperCase() ? ext : "音频";
+  // Average bitrate estimated from the real file size and duration;
+  // null until the duration is known, so no made-up number is shown.
+  const bitrateKbps =
+    Number.isFinite(duration) && duration > 0 && node.size > 0
+      ? Math.round((node.size * 8) / duration / 1000)
+      : null;
+
+  const toggle = () => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (audio.paused || audio.ended) {
+      if (audio.ended) audio.currentTime = 0;
+      setError(null);
+      audio.play().catch(() => setError("无法播放此音频，可下载后播放。"));
+    } else {
+      audio.pause();
+    }
+  };
+
+  const seek = (value: number) => {
+    const audio = audioRef.current;
+    setCurrent(value);
+    if (audio && Number.isFinite(value)) audio.currentTime = value;
+  };
+
+  return (
+    <div className="w-full max-w-md rounded-3xl border border-white/10 bg-white/[0.07] px-4 py-4 shadow-2xl">
+      <audio
+        ref={audioRef}
+        src={url}
+        preload="metadata"
+        aria-label={node.name}
+        onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
+        onDurationChange={(e) => setDuration(e.currentTarget.duration || 0)}
+        onTimeUpdate={(e) => setCurrent(e.currentTarget.currentTime)}
+        onPlay={() => setPlaying(true)}
+        onPause={() => setPlaying(false)}
+        onEnded={() => setPlaying(false)}
+        onError={() => setError("无法播放此音频，可下载后播放。")}
+      />
+      <div className="flex items-center gap-3">
+        <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-white/10">
+          <NodeIcon node={node} size={40} />
+        </div>
+        <p className="min-w-0 flex-1 truncate text-base font-medium" title={node.name}>
+          {node.name}
+        </p>
+      </div>
+
+      <div className="mt-3 flex items-center gap-2">
+        <button
+          type="button"
+          aria-label={playing ? "暂停播放" : "播放音乐"}
+          onClick={toggle}
+          className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[#a8c7fa] text-[#062e6f] hover:bg-[#c2d9fc] active:bg-[#c2d9fc]"
+        >
+          <Icon name={playing ? "pause" : "play"} size={26} />
+        </button>
+        <span className="w-11 shrink-0 text-right text-xs tabular-nums text-white/75">
+          {fmtPlaybackTime(current)}
+        </span>
+        <input
+          type="range"
+          aria-label="播放进度"
+          aria-valuetext={`${fmtPlaybackTime(current)} / ${fmtPlaybackTime(duration)}`}
+          min={0}
+          max={duration > 0 ? duration : 0}
+          step={0.1}
+          value={Math.min(current, duration || current)}
+          disabled={duration <= 0}
+          onChange={(e) => seek(Number(e.target.value))}
+          className="h-11 min-w-0 flex-1 cursor-pointer accent-[#a8c7fa] disabled:cursor-default disabled:opacity-40"
+        />
+        <span className="w-11 shrink-0 text-xs tabular-nums text-white/75">
+          {duration > 0 ? fmtPlaybackTime(duration) : "--:--"}
+        </span>
+      </div>
+
+      {error && <p className="mt-1 text-center text-xs text-[#f2b8b5]">{error}</p>}
+
+      {/* File info, always the bottom line of the player box:
+          bitrate · format · size · duration. */}
+      <div className="mt-2 flex items-baseline gap-2 border-t border-white/10 pt-2.5 text-xs text-white/65">
+        <span className="min-w-0 flex-1 truncate tabular-nums">
+          {bitrateKbps !== null ? `${bitrateKbps} kbps` : "— kbps"}
+        </span>
+        <span className="shrink-0 tabular-nums">
+          {format} · {fmtSize(node.size)}
+          {duration > 0 ? ` · ${fmtPlaybackTime(duration)}` : ""}
+        </span>
+      </div>
+    </div>
+  );
+}
+
 /* ---------------- preview ---------------- */
 function Preview({
   node,
@@ -2670,7 +3655,9 @@ function Preview({
     ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "heic", "avif"].includes(ext);
   const isPdf = node.mimeType === "application/pdf" || ext === "pdf";
   const isVideo = node.mimeType.startsWith("video/");
-  const isAudio = node.mimeType.startsWith("audio/");
+  const isAudio =
+    node.mimeType.startsWith("audio/") ||
+    ["mp3", "wav", "m4a", "flac", "ogg", "aac", "opus", "wma"].includes(ext);
   const isText =
     node.mimeType.startsWith("text/") ||
     ["txt", "md", "json", "csv", "log", "js", "ts", "tsx", "py", "html", "htm", "xhtml", "css", "xml", "yml", "yaml"].includes(ext);
@@ -2825,7 +3812,7 @@ function Preview({
       </div>
 
       <div
-        className={`relative flex min-h-0 flex-1 items-center justify-center overflow-auto px-3 pb-safe md:px-8 ${
+        className={`relative flex min-h-0 flex-1 items-center justify-center overflow-auto px-3 pb-safe-offset-20 md:px-8 md:pb-safe-offset-4 ${
           isImage && imageTotal > 1 ? "touch-pan-y select-none [-webkit-touch-callout:none]" : ""
         }`}
         {...(isImage && imageTotal > 1
@@ -2874,10 +3861,7 @@ function Preview({
         ) : isVideo ? (
           <video src={url} controls className="max-h-full max-w-full rounded-lg" aria-label={node.name} />
         ) : isAudio ? (
-          <div className="flex w-full max-w-md flex-col items-center gap-6">
-            <NodeIcon node={node} size={96} />
-            <audio src={url} controls className="w-full" aria-label={node.name} />
-          </div>
+          <AudioPlayer key={node.id} node={node} url={url} />
         ) : isText && node.size <= 1024 * 1024 ? (
           <div className="flex h-full w-full max-w-3xl flex-col py-2">
             <textarea

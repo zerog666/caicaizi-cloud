@@ -2,7 +2,7 @@
 // Structured metadata lives in ctx.db (nodes); file bytes live in ctx.blobs.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { eq, inArray } from "drizzle-orm";
+import { asc, eq, inArray, lt } from "drizzle-orm";
 import * as schema from "./schema";
 
 type NodeRow = typeof schema.nodes.$inferSelect;
@@ -224,6 +224,50 @@ function safeMimeType(raw: string): string {
 const nameField = z.string().trim().min(1, "名称不能为空").max(255, "名称太长了");
 const parentField = z.number().int().positive().nullable();
 
+/* ---------------- chunked (background) uploads ----------------
+ * The transfer queue uploads in 512 KB slices so progress is real and a
+ * transfer can be cancelled between slices. Slices wait in upload_chunks
+ * until finishUpload assembles them; the session row pins the name,
+ * target folder and size at begin time, so later calls cannot redirect
+ * the file somewhere the caller has no write access to.
+ */
+const MAX_CHUNKED_UPLOAD = 25 * 1024 * 1024;
+const MAX_CHUNK_BYTES = 512 * 1024;
+const MAX_CHUNKS = Math.ceil(MAX_CHUNKED_UPLOAD / MAX_CHUNK_BYTES);
+const uploadIdField = z.string().uuid();
+
+type UploadSessionRow = typeof schema.uploadSessions.$inferSelect;
+
+async function requireUploadSession(ctx: Ctx, uploadId: string): Promise<UploadSessionRow> {
+  const [row] = await ctx
+    .db<typeof schema>()
+    .select()
+    .from(schema.uploadSessions)
+    .where(eq(schema.uploadSessions.id, uploadId));
+  if (!row) throw new Error("上传会话不存在，可能已过期，请重试。");
+  return row;
+}
+
+async function dropUploadSession(ctx: Ctx, uploadId: string): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  await db.delete(schema.uploadChunks).where(eq(schema.uploadChunks.uploadId, uploadId));
+  await db.delete(schema.uploadSessions).where(eq(schema.uploadSessions.id, uploadId));
+}
+
+/** Sweep sessions abandoned mid-transfer (tab closed, cancel lost, …). */
+async function sweepStaleUploads(ctx: Ctx): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const stale = await db
+    .select({ id: schema.uploadSessions.id })
+    .from(schema.uploadSessions)
+    .where(lt(schema.uploadSessions.createdAt, cutoff));
+  if (stale.length === 0) return;
+  const ids = stale.map((s) => s.id);
+  await db.delete(schema.uploadChunks).where(inArray(schema.uploadChunks.uploadId, ids));
+  await db.delete(schema.uploadSessions).where(inArray(schema.uploadSessions.id, ids));
+}
+
 export const Actions = {
   listNodes: defineAction({
     description: "列出云盘中的文件和文件夹（含回收站）及已用存储空间；协作者只能看到对自己开放的项目。",
@@ -408,6 +452,127 @@ export const Actions = {
       if (!inserted) throw new Error("上传失败。");
       ctx.invalidateQueries();
       return { node: await toNodeOut(ctx, inserted) };
+    },
+  }),
+
+  beginUpload: defineAction({
+    description: "开始一个分片上传（后台传输用），返回上传会话 id，之后逐片调用 uploadChunk、最后 finishUpload。",
+    request: z.object({
+      name: nameField,
+      parentId: parentField,
+      mimeType: z.string().max(200).default(""),
+      size: z.number().int().min(0).max(MAX_CHUNKED_UPLOAD, "文件超过 25 MB 上限"),
+      chunkCount: z.number().int().min(1).max(MAX_CHUNKS),
+    }),
+    response: z.object({ uploadId: z.string() }),
+    async handler(ctx, args) {
+      const access = await accessContext(ctx);
+      requireWriteInFolder(access, args.parentId);
+      await sweepStaleUploads(ctx);
+      const uploadId = crypto.randomUUID();
+      await ctx.db<typeof schema>().insert(schema.uploadSessions).values({
+        id: uploadId,
+        name: args.name,
+        parentId: args.parentId,
+        mimeType: args.mimeType,
+        size: args.size,
+        chunkCount: args.chunkCount,
+      });
+      return { uploadId };
+    },
+  }),
+
+  uploadChunk: defineAction({
+    description: "上传一个文件分片（base64，最大 512 KB）；同一分片重复发送会覆盖，可安全重试。",
+    request: z.object({
+      uploadId: uploadIdField,
+      index: z.number().int().min(0).max(MAX_CHUNKS - 1),
+      // 512 KB raw -> 699052 base64 chars.
+      dataBase64: z.string().max(699_052),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const session = await requireUploadSession(ctx, args.uploadId);
+      if (args.index >= session.chunkCount) throw new Error("分片序号超出范围。");
+      // Permission is re-checked per chunk: revoking write access stops a
+      // transfer already in flight, not just the next one.
+      requireWriteInFolder(await accessContext(ctx), session.parentId);
+      const bytes = Uint8Array.from(atob(args.dataBase64), (c) => c.charCodeAt(0));
+      if (bytes.byteLength > MAX_CHUNK_BYTES) throw new Error("分片太大了。");
+      await ctx
+        .db<typeof schema>()
+        .insert(schema.uploadChunks)
+        .values({ uploadId: args.uploadId, idx: args.index, data: args.dataBase64 })
+        .onConflictDoUpdate({
+          target: [schema.uploadChunks.uploadId, schema.uploadChunks.idx],
+          set: { data: args.dataBase64 },
+        });
+      return { ok: true };
+    },
+  }),
+
+  finishUpload: defineAction({
+    description: "分片全部传完后组装成文件存入云盘，返回新建的文件节点。",
+    request: z.object({ uploadId: uploadIdField }),
+    response: z.object({ node: nodeShape }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const session = await requireUploadSession(ctx, args.uploadId);
+      const access = await accessContext(ctx);
+      requireWriteInFolder(access, session.parentId);
+      const chunks = await db
+        .select()
+        .from(schema.uploadChunks)
+        .where(eq(schema.uploadChunks.uploadId, args.uploadId))
+        .orderBy(asc(schema.uploadChunks.idx));
+      if (
+        chunks.length !== session.chunkCount ||
+        chunks.some((c, i) => c.idx !== i)
+      ) {
+        throw new Error("分片不完整，请重试上传。");
+      }
+      const parts = chunks.map((c) => Uint8Array.from(atob(c.data), (ch) => ch.charCodeAt(0)));
+      const total = parts.reduce((sum, p) => sum + p.byteLength, 0);
+      if (total !== session.size) throw new Error("文件大小对不上，请重试上传。");
+      const bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const part of parts) {
+        bytes.set(part, offset);
+        offset += part.byteLength;
+      }
+      const name = uniqueName(access, access.rows, session.parentId, session.name);
+      const mimeType = safeMimeType(session.mimeType);
+      const blobKey = `files/${crypto.randomUUID()}`;
+      await ctx.blobs.put(blobKey, bytes, {
+        contentType: mimeType.startsWith("text/") ? `${mimeType}; charset=utf-8` : mimeType,
+      });
+      const [inserted] = await db
+        .insert(schema.nodes)
+        .values({
+          name,
+          kind: "file",
+          parentId: session.parentId,
+          blobKey,
+          mimeType,
+          size: total,
+        })
+        .returning();
+      if (!inserted) throw new Error("上传失败。");
+      await dropUploadSession(ctx, args.uploadId);
+      ctx.invalidateQueries();
+      return { node: await toNodeOut(ctx, inserted) };
+    },
+  }),
+
+  abortUpload: defineAction({
+    description: "取消一个分片上传，清理已传的分片。",
+    request: z.object({ uploadId: uploadIdField }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      // Possession of the unguessable session id is enough to clean up,
+      // even if write access was revoked mid-transfer.
+      await dropUploadSession(ctx, args.uploadId);
+      return { ok: true };
     },
   }),
 
