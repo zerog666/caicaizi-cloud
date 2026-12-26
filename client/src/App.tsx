@@ -5,6 +5,7 @@ import { PdfViewer } from "@hatch/space-sdk/pdf";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
+import { VideoPlayer } from "./video-player";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -280,6 +281,16 @@ function isImageNode(node: NodeT): boolean {
   return (
     node.mimeType.startsWith("image/") ||
     ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "heic", "avif"].includes(ext)
+  );
+}
+
+/** Audio files (same detection as the preview player: MIME, then extension). */
+function isAudioNode(node: NodeT): boolean {
+  if (node.kind !== "file") return false;
+  const ext = (node.name.split(".").pop() ?? "").toLowerCase();
+  return (
+    node.mimeType.startsWith("audio/") ||
+    ["mp3", "wav", "m4a", "flac", "ogg", "aac", "opus", "wma"].includes(ext)
   );
 }
 
@@ -860,19 +871,25 @@ export function App() {
   };
   const download = (node: NodeT) => downloadNodes([node]);
 
-  const cancelTransfer = (id: string) => {
+  const cancelTransfer = (id: string, silent = false) => {
     const job = transferJobs.current.get(id);
     if (!job) return;
     job.canceled = true;
     job.abort?.abort();
     transferQueue.current = transferQueue.current.filter((q) => q !== id);
     updateTransfer(id, { status: "canceled", speed: 0, detail: undefined });
+    if (!silent) showToast(job.kind === "upload" ? "已取消上传" : "已取消下载");
   };
 
   const cancelAllTransfers = () => {
+    let canceled = 0;
     for (const t of transfers) {
-      if (t.status === "queued" || t.status === "active") cancelTransfer(t.id);
+      if (t.status === "queued" || t.status === "active") {
+        cancelTransfer(t.id, true);
+        canceled += 1;
+      }
     }
+    if (canceled > 0) showToast("已取消全部传输");
   };
 
   const retryTransfer = (id: string) => {
@@ -2071,18 +2088,24 @@ export function App() {
         />
       )}
 
-      {/* ------- transfer panel (background queue progress) ------- */}
+      {/* ------- transfer panel (background queue progress) -------
+          Desktop: centered over the file/folder content panel, edges aligned
+          with it — outer column is max-w-[1320px] centered, sidebar w-56
+          (224px), main panel md:mx-3 (12px), so left = centering offset +
+          236px and width = column − 248px. Inner px-4/mx-4 matches the
+          main panel's md:px-4, so the task table spans the folder grid. */}
       {transferOpen && (
         <>
           <div className="fixed inset-0 z-50 bg-black/40" onClick={() => setTransferOpen(false)} />
           <div
             role="dialog"
             aria-label="传输进度"
-            className="fixed inset-x-0 bottom-0 z-50 max-h-[85dvh] overflow-y-auto rounded-t-3xl bg-[var(--bg)] pb-safe-offset-20 shadow-[0_-4px_24px_rgba(0,0,0,0.3)] md:inset-x-auto md:bottom-6 md:right-6 md:max-h-[calc(100dvh-48px)] md:w-[28rem] md:rounded-3xl md:pb-2 md:shadow-[0_4px_24px_rgba(0,0,0,0.35)]"
+            className="fixed inset-x-0 bottom-0 z-50 max-h-[85dvh] overflow-y-auto rounded-t-3xl bg-[var(--bg)] pb-safe-offset-20 shadow-[0_-4px_24px_rgba(0,0,0,0.3)] md:bottom-auto md:left-[calc((100vw-min(1320px,100vw))/2+236px)] md:right-auto md:top-1/2 md:max-h-[calc(100dvh-48px)] md:w-[calc(min(1320px,100vw)-248px)] md:-translate-y-1/2 md:rounded-3xl md:pb-2 md:shadow-[0_4px_24px_rgba(0,0,0,0.35)]"
           >
-            {/* header: title + subtitle, 全部取消 on the right */}
-            <div className="flex items-center gap-2 px-4 pt-4">
-              <p className="min-w-0 flex-1 whitespace-nowrap text-xl font-semibold">
+            {/* header: title + subtitle left; 全部取消 / 清除… right
+                (on phones 清除… wraps to its own row under the title) */}
+            <div className="flex flex-wrap items-center gap-2 px-4 pt-4">
+              <p className="order-1 min-w-0 flex-1 whitespace-nowrap text-xl font-semibold">
                 传输
                 <span className="ml-2 text-[13px] font-normal text-[var(--dim)] min-[400px]:text-sm">
                   全部上传与下载进程
@@ -2093,28 +2116,28 @@ export function App() {
                 aria-label="全部取消"
                 disabled={pendingTransfers.length === 0}
                 onClick={cancelAllTransfers}
-                className="flex h-10 shrink-0 items-center whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 text-sm hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+                className="order-2 flex h-10 shrink-0 items-center whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 text-sm hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 全部取消
               </button>
+              <div className="order-4 w-full pt-1 md:order-3 md:w-auto md:pt-0">
+                <button
+                  type="button"
+                  aria-label="清除已完成/失败记录"
+                  disabled={finishedTransfers === 0}
+                  onClick={clearFinishedTransfers}
+                  className="flex h-10 items-center whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 text-sm hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  清除已完成/失败记录
+                </button>
+              </div>
               <button
                 type="button"
                 aria-label="关闭传输面板"
                 onClick={() => setTransferOpen(false)}
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[var(--dim)] hover:bg-[var(--surface-hover)]"
+                className="order-3 flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[var(--dim)] hover:bg-[var(--surface-hover)] md:order-4"
               >
                 <Icon name="close" size={20} />
-              </button>
-            </div>
-            <div className="px-4 pt-3">
-              <button
-                type="button"
-                aria-label="清除已完成/失败记录"
-                disabled={finishedTransfers === 0}
-                onClick={clearFinishedTransfers}
-                className="flex h-10 items-center whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 text-sm hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                清除已完成/失败记录
               </button>
             </div>
             {/* filter capsules with counts; selected is the dark pill */}
@@ -2130,14 +2153,16 @@ export function App() {
                     onClick={() => setTransferFilter(f.key)}
                     className={`flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-full border px-3.5 text-sm ${
                       selected
-                        ? "border-transparent bg-[var(--text)] font-medium text-[var(--bg)]"
+                        ? "border-transparent bg-[var(--text)] font-medium text-[var(--bg)] md:bg-[#e4572e] md:text-white"
                         : "border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-hover)]"
                     }`}
                   >
                     <span className="whitespace-nowrap">{f.label}</span>
                     <span
                       className={`min-w-6 rounded-full px-1 py-0.5 text-center text-xs tabular-nums ${
-                        selected ? "bg-[var(--bg)]/25" : "bg-[var(--sidebar)] text-[var(--dim)]"
+                        selected
+                          ? "bg-[var(--bg)]/25 md:bg-white/25 md:text-white"
+                          : "bg-[var(--sidebar)] text-[var(--dim)]"
                       }`}
                     >
                       {f.count}
@@ -2166,8 +2191,9 @@ export function App() {
                 </div>
               </div>
             )}
-            {/* task card: empty state or the filtered list */}
-            <div className="mx-4 mb-2 mt-3 overflow-hidden rounded-3xl border border-[var(--border)] bg-[var(--surface)]">
+            {/* task card: empty state or the filtered list; on desktop the
+                list is a table （文件/方向/大小/进度/速度·状态/操作） */}
+            <div className="mx-4 mb-2 mt-3 overflow-hidden rounded-3xl border border-[var(--border)] bg-[var(--surface)] md:rounded-2xl">
             {filteredTransfers.length === 0 ? (
               <div className="px-6 py-12 text-center">
                 <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-[1.4rem] bg-gradient-to-br from-[#2f7bff] to-[#7b3ff2] text-white shadow-[0_8px_20px_rgba(63,90,246,0.35)]">
@@ -2198,6 +2224,18 @@ export function App() {
                 </p>
               </div>
             ) : (
+              <>
+              <div
+                aria-hidden="true"
+                className="hidden border-b border-[var(--border)] px-4 py-2.5 text-sm text-[var(--dim)] md:grid md:grid-cols-[minmax(0,2.4fr)_5.5rem_9.5rem_minmax(0,1.8fr)_minmax(0,1.2fr)_5.5rem] md:items-center md:gap-3"
+              >
+                <span>文件</span>
+                <span>方向</span>
+                <span>大小</span>
+                <span>进度</span>
+                <span>速度/状态</span>
+                <span className="text-right">操作</span>
+              </div>
               <ul className="divide-y divide-[var(--border)]">
                 {filteredTransfers.map((t) => {
                   const percent =
@@ -2220,66 +2258,96 @@ export function App() {
                     t.status === "active" && t.speed > 0 && t.size > t.loaded
                       ? fmtEta((t.size - t.loaded) / t.speed)
                       : "";
+                  const shortStatus =
+                    t.status === "queued"
+                      ? "等待中"
+                      : t.status === "active"
+                        ? t.kind === "upload"
+                          ? "上传中"
+                          : "下载中"
+                        : t.status === "done"
+                          ? "已完成"
+                          : t.status === "error"
+                            ? "失败"
+                            : "已取消";
+                  const actionCount =
+                    (t.status === "queued" || t.status === "active" ? 1 : 0) +
+                    (t.status === "error" || t.status === "canceled" ? 1 : 0) +
+                    (t.status !== "queued" && t.status !== "active" ? 1 : 0);
                   return (
-                    <li key={t.id} className="flex items-start gap-3 px-4 py-2.5">
-                      <span
-                        className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${
-                          t.status === "done"
-                            ? "bg-[#e6f4ea] text-[#188038]"
-                            : t.status === "error"
-                              ? "bg-[#fce8e6] text-[var(--danger)]"
-                              : "bg-[var(--selected-soft)] text-[var(--accent)]"
-                        }`}
-                      >
-                        <Icon
-                          name={
-                            t.status === "done"
-                              ? "check"
-                              : t.status === "error" || t.status === "canceled"
-                                ? "close"
-                                : t.kind === "upload"
-                                  ? "upload"
-                                  : "download"
-                          }
-                          size={18}
-                        />
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm font-medium">{t.name}</p>
-                        <p className="mt-0.5 break-words text-xs text-[var(--dim)]">
-                          {t.kind === "upload" ? "上传" : "下载"} · {statusText}
-                          {t.status !== "queued" && (
-                            <>
-                              {" · "}
-                              {fmtSize(Math.min(t.loaded, t.size))} / {fmtSize(t.size)} · {percent}%
-                            </>
-                          )}
-                          {t.status === "active" && t.speed > 0 && <> · {fmtSpeed(t.speed)}</>}
-                          {eta && <> · {eta}</>}
-                        </p>
-                        <div
-                          role="progressbar"
-                          aria-label={`${t.name} 传输进度`}
-                          aria-valuemin={0}
-                          aria-valuemax={100}
-                          aria-valuenow={percent}
-                          className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-[var(--sidebar)]"
+                    <li
+                      key={t.id}
+                      className="relative px-4 py-3 md:grid md:grid-cols-[minmax(0,2.4fr)_5.5rem_9.5rem_minmax(0,1.8fr)_minmax(0,1.2fr)_5.5rem] md:items-center md:gap-3 md:py-2.5 md:hover:bg-[var(--surface-hover)]"
+                    >
+                      {/* Phone: stacked task card （文件名/状态/方向·大小·状态/进度条+百分比）.
+                          Desktop: this wrapper dissolves (md:contents) and each
+                          child becomes a table cell in its column. */}
+                      <div className="flex min-w-0 flex-col md:contents">
+                        <p
+                          title={t.name}
+                          className={`min-w-0 truncate text-[15px] font-medium md:col-start-1 md:row-start-1 md:pr-0 md:text-sm ${
+                            actionCount > 1 ? "pr-20" : "pr-10"
+                          }`}
                         >
+                          {t.name}
+                        </p>
+                        <p
+                          className={`mt-0.5 break-words text-[13px] md:hidden ${
+                            t.status === "error" ? "text-[var(--danger)]" : "text-[var(--dim)]"
+                          }`}
+                        >
+                          {statusText}
+                        </p>
+                        <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px] tabular-nums text-[var(--dim)] md:hidden">
+                          <span className="flex items-center gap-1">
+                            <Icon name={t.kind === "upload" ? "upload" : "download"} size={14} />
+                            {t.kind === "upload" ? "上传" : "下载"}
+                          </span>
+                          <span>
+                            {fmtSize(Math.min(t.loaded, t.size))} / {fmtSize(t.size)}
+                          </span>
+                          <span>{shortStatus}</span>
+                          {t.status === "active" && t.speed > 0 && <span>{fmtSpeed(t.speed)}</span>}
+                          {eta && <span>{eta}</span>}
+                        </p>
+                        <span className="hidden items-center gap-1 whitespace-nowrap text-sm md:col-start-2 md:row-start-1 md:flex">
+                          <Icon name={t.kind === "upload" ? "upload" : "download"} size={16} />
+                          {t.kind === "upload" ? "上传" : "下载"}
+                        </span>
+                        <span className="hidden whitespace-nowrap text-sm tabular-nums md:col-start-3 md:row-start-1 md:block">
+                          {fmtSize(Math.min(t.loaded, t.size))} / {fmtSize(t.size)}
+                        </span>
+                        <div className="mt-2 flex items-center gap-2 md:col-start-4 md:row-start-1 md:mt-0">
                           <div
-                            className={`h-full rounded-full transition-[width] duration-300 ${
-                              t.status === "done"
-                                ? "bg-[#188038]"
-                                : t.status === "error"
-                                  ? "bg-[var(--danger)]"
-                                  : t.status === "canceled"
-                                    ? "bg-[var(--dim)]"
-                                    : "bg-[var(--accent)]"
-                            }`}
-                            style={{ width: `${percent}%` }}
-                          />
+                            role="progressbar"
+                            aria-label={`${t.name} 传输进度`}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-valuenow={percent}
+                            className="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--sidebar)] md:h-1.5"
+                          >
+                            <div
+                              className={`h-full rounded-full transition-[width] duration-300 ${
+                                t.status === "error" ? "bg-[var(--danger)]" : "bg-[var(--accent)]"
+                              }`}
+                              style={{ width: `${percent}%` }}
+                            />
+                          </div>
+                          <span className="w-11 shrink-0 text-right text-sm tabular-nums">
+                            {percent}%
+                          </span>
                         </div>
+                        <span
+                          className={`hidden min-w-0 break-words text-sm tabular-nums md:col-start-5 md:row-start-1 md:block ${
+                            t.status === "error" ? "text-[var(--danger)]" : ""
+                          }`}
+                        >
+                          {t.status === "active" && t.speed > 0
+                            ? `${fmtSpeed(t.speed)}${eta ? ` · ${eta}` : ""}`
+                            : statusText}
+                        </span>
                       </div>
-                      <div className="flex shrink-0 items-center">
+                      <div className="absolute right-2 top-2 flex shrink-0 items-center justify-end md:static md:col-start-6 md:row-start-1">
                         {(t.status === "queued" || t.status === "active") && (
                           <button
                             type="button"
@@ -2315,6 +2383,7 @@ export function App() {
                   );
                 })}
               </ul>
+              </>
             )}
             </div>
           </div>
@@ -2325,7 +2394,7 @@ export function App() {
       {toast && (
         <div
           role="status"
-          className="fixed bottom-safe-offset-40 left-3 z-[60] max-w-[calc(100vw-24px)] rounded-lg bg-[#202124] px-4 py-3 text-sm text-white shadow-lg md:bottom-6 md:left-6"
+          className="fixed bottom-safe-offset-40 left-1/2 z-[60] max-w-[calc(100vw-24px)] -translate-x-1/2 rounded-full bg-[#202124] px-5 py-2.5 text-center text-sm text-white shadow-lg md:bottom-6"
         >
           {toast}
         </div>
@@ -3421,9 +3490,29 @@ function DetailsDialog({
 }) {
   const [note, setNote] = useState(node.note);
   const kind = fileKind(node);
+  // Audio bitrate: average estimated from file size × 8 ÷ duration, the
+  // same estimate as the music player. Duration comes from a hidden
+  // metadata-only <audio> probe; until it is known (or if it never loads)
+  // the row shows — rather than a made-up number. recordAccess=false:
+  // opening 详情 is not opening the file, so 最近打开 must not move.
+  const isAudio = isAudioNode(node);
+  const [audioDuration, setAudioDuration] = useState<{ id: number; seconds: number } | null>(null);
+  const audioUrlQuery = useQuery({
+    queryKey: ["audioMetaUrl", node.id, node.modifiedAt],
+    queryFn: () => api.getFileUrl({ id: node.id, recordAccess: false }),
+    enabled: isAudio,
+    staleTime: 10 * 60 * 1000,
+    retry: 1,
+  });
+  const duration = audioDuration?.id === node.id ? audioDuration.seconds : 0;
+  const bitrate =
+    Number.isFinite(duration) && duration > 0 && node.size > 0
+      ? `${Math.round((node.size * 8) / duration / 1000)} kbps`
+      : "—";
   const rows: [string, string][] = [
     ["类型", kind.label],
     ...(node.kind === "file" ? ([["大小", fmtSize(node.size)]] as [string, string][]) : []),
+    ...(isAudio ? ([["比特率", bitrate]] as [string, string][]) : []),
     ["位置", path],
     ["创建时间", new Date(node.createdAt).toLocaleString("zh-CN")],
     ["修改时间", new Date(node.modifiedAt).toLocaleString("zh-CN")],
@@ -3440,11 +3529,26 @@ function DetailsDialog({
         <NodeIcon node={node} size={40} />
         <p className="min-w-0 flex-1 break-words font-medium">{node.name}</p>
       </div>
+      {isAudio && audioUrlQuery.data?.url && (
+        <audio
+          src={audioUrlQuery.data.url}
+          preload="metadata"
+          aria-hidden="true"
+          className="hidden"
+          onLoadedMetadata={(e) =>
+            setAudioDuration({ id: node.id, seconds: e.currentTarget.duration || 0 })
+          }
+          onDurationChange={(e) =>
+            setAudioDuration({ id: node.id, seconds: e.currentTarget.duration || 0 })
+          }
+          onError={() => setAudioDuration(null)}
+        />
+      )}
       <dl className="mt-5 space-y-3 text-sm">
         {rows.map(([k, v]) => (
           <div key={k} className="flex gap-4">
             <dt className="w-20 shrink-0 text-[var(--dim)]">{k}</dt>
-            <dd className="min-w-0 break-words">{v}</dd>
+            <dd className="min-w-0 break-words tabular-nums">{v}</dd>
           </div>
         ))}
       </dl>
@@ -3654,7 +3758,11 @@ function Preview({
     node.mimeType.startsWith("image/") ||
     ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "heic", "avif"].includes(ext);
   const isPdf = node.mimeType === "application/pdf" || ext === "pdf";
-  const isVideo = node.mimeType.startsWith("video/");
+  // Extension fallback (like image/audio): desktop uploads may carry no
+  // MIME type, and such a video must still open in the player.
+  const isVideo =
+    node.mimeType.startsWith("video/") ||
+    ["mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp", "ogv"].includes(ext);
   const isAudio =
     node.mimeType.startsWith("audio/") ||
     ["mp3", "wav", "m4a", "flac", "ogg", "aac", "opus", "wma"].includes(ext);
@@ -3859,7 +3967,17 @@ function Preview({
             />
           </div>
         ) : isVideo ? (
-          <video src={url} controls className="max-h-full max-w-full rounded-lg" aria-label={node.name} />
+          <VideoPlayer
+            key={node.id}
+            node={node}
+            url={url}
+            storedContentType={urlQuery.data?.contentType}
+            onDownload={onDownload}
+            onRefreshUrl={async () => {
+              const refreshed = await urlQuery.refetch();
+              return refreshed.data?.url ?? null;
+            }}
+          />
         ) : isAudio ? (
           <AudioPlayer key={node.id} node={node} url={url} />
         ) : isText && node.size <= 1024 * 1024 ? (

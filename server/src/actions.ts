@@ -209,7 +209,44 @@ function uniqueName(
  * HTML/SVG files still preview in the client (textarea / <img>) by
  * extension, which cannot execute their scripts.
  */
-function safeMimeType(raw: string): string {
+/**
+ * Inert types inferred from the file extension when the uploader sent no
+ * usable MIME type (desktop browsers / drag-and-drop often send "" or
+ * application/octet-stream for e.g. .mp4). Without this the blob is stored
+ * as octet-stream and, served with nosniff, a <video> element refuses to
+ * play it. Active types (html/svg/…) are deliberately absent.
+ */
+const EXT_MIME: Record<string, string> = {
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  mov: "video/quicktime",
+  webm: "video/webm",
+  mkv: "video/x-matroska",
+  avi: "video/x-msvideo",
+  "3gp": "video/3gpp",
+  ogv: "video/ogg",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  m4a: "audio/mp4",
+  flac: "audio/flac",
+  ogg: "audio/ogg",
+  aac: "audio/aac",
+  opus: "audio/opus",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  bmp: "image/bmp",
+  avif: "image/avif",
+  heic: "image/heic",
+  pdf: "application/pdf",
+  txt: "text/plain",
+  md: "text/markdown",
+  csv: "text/csv",
+};
+
+function safeMimeType(raw: string, name = ""): string {
   const mime = (raw.split(";")[0] ?? "").trim().toLowerCase();
   if (
     /^image\/(png|jpe?g|gif|webp|bmp|avif|heic|heif|tiff|x-icon|vnd\.microsoft\.icon)$/.test(mime)
@@ -218,7 +255,8 @@ function safeMimeType(raw: string): string {
   }
   if (/^(video|audio)\/[a-z0-9][a-z0-9.+-]*$/.test(mime)) return mime;
   if (["application/pdf", "text/plain", "text/markdown", "text/csv"].includes(mime)) return mime;
-  return "application/octet-stream";
+  const ext = (name.split(".").pop() ?? "").toLowerCase();
+  return EXT_MIME[ext] ?? "application/octet-stream";
 }
 
 const nameField = z.string().trim().min(1, "名称不能为空").max(255, "名称太长了");
@@ -433,7 +471,7 @@ export const Actions = {
       const bytes = Uint8Array.from(atob(args.dataBase64), (c) => c.charCodeAt(0));
       const rows = access.rows;
       const name = uniqueName(access, rows, args.parentId, args.name);
-      const mimeType = safeMimeType(args.mimeType);
+      const mimeType = safeMimeType(args.mimeType, args.name);
       const blobKey = `files/${crypto.randomUUID()}`;
       await ctx.blobs.put(blobKey, bytes, {
         contentType: mimeType.startsWith("text/") ? `${mimeType}; charset=utf-8` : mimeType,
@@ -541,7 +579,7 @@ export const Actions = {
         offset += part.byteLength;
       }
       const name = uniqueName(access, access.rows, session.parentId, session.name);
-      const mimeType = safeMimeType(session.mimeType);
+      const mimeType = safeMimeType(session.mimeType, session.name);
       const blobKey = `files/${crypto.randomUUID()}`;
       await ctx.blobs.put(blobKey, bytes, {
         contentType: mimeType.startsWith("text/") ? `${mimeType}; charset=utf-8` : mimeType,
@@ -1023,14 +1061,17 @@ export const Actions = {
       id: z.number().int().positive(),
       recordAccess: z.boolean().optional(),
     }),
-    response: z.object({ url: z.string() }),
+    response: z.object({ url: z.string(), contentType: z.string(), size: z.number() }),
     async handler(ctx, args) {
       const row = await requireNode(ctx, args.id);
       const access = await accessContext(ctx);
       const level = access.effective.get(row.id) ?? access.global;
       if (!access.owner && level === "none") throw new Error("文件不存在，可能已被删除。");
       if (row.kind !== "file" || !row.blobKey) throw new Error("这个项目没有可下载的内容。");
-      const url = await ctx.blobs.getUrl(row.blobKey);
+      const [url, meta] = await Promise.all([
+        ctx.blobs.getUrl(row.blobKey),
+        ctx.blobs.head(row.blobKey).catch(() => null),
+      ]);
       if (args.recordAccess !== false && (access.owner || level === "write")) {
         await ctx
           .db<typeof schema>()
@@ -1038,7 +1079,11 @@ export const Actions = {
           .set({ accessedAt: new Date() })
           .where(eq(schema.nodes.id, args.id));
       }
-      return { url };
+      return {
+        url,
+        contentType: meta?.contentType ?? row.mimeType,
+        size: meta?.sizeBytes ?? row.size,
+      };
     },
   }),
 } satisfies ActionsModule;
